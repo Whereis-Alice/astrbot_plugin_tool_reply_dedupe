@@ -1,0 +1,2 @@
+# astrbot_plugin_tool_reply_dedupe
+AstrBot 工具调用后的同轮重复回复去重
