@@ -1,0 +1,13 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "启用工具回复去重",
+    "default": true
+  },
+  "debug_logging": {
+    "type": "bool",
+    "description": "记录工具回复判断过程",
+    "hint": "在系统日志中记录工具完成、发送确认及放行原因。命中的拦截始终写入 INFO 日志。",
+    "default": false
+  }
+}

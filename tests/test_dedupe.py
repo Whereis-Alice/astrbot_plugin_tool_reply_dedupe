@@ -1,0 +1,184 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from astrbot.api.event import MessageEventResult, ResultContentType
+from astrbot.api.message_components import At, Plain, Reply, Video
+from astrbot.api.provider import LLMResponse
+from mcp.types import CallToolResult
+
+from main import ToolReplyDedupe
+
+TEXT = "视频渲染完成，请查收"
+TOOL = SimpleNamespace(name="send_message_to_user")
+
+
+class Event:
+    unified_msg_origin = "default:GroupMessage:12345"
+
+    def __init__(self):
+        self.message_obj = SimpleNamespace(message_id="42")
+        self.extras = {}
+        self.result = None
+
+    def set_extra(self, key, value):
+        self.extras[key] = value
+
+    def get_extra(self, key=None, default=None):
+        return self.extras.get(key, default)
+
+    def get_result(self):
+        return self.result
+
+    def set_result(self, result):
+        self.result = result
+
+    def clear_result(self):
+        self.result = None
+
+    def get_sender_id(self):
+        return "21"
+
+    def get_platform_id(self):
+        return "default"
+
+    def get_platform_name(self):
+        return "aiocqhttp"
+
+
+def reply(*components, content_type=ResultContentType.LLM_RESULT):
+    return MessageEventResult(chain=list(components), result_content_type=content_type)
+
+
+async def finish_tool(plugin, event, *, error=False):
+    await plugin.on_tool_respond(
+        event, TOOL, {}, CallToolResult(content=[], isError=error)
+    )
+
+
+async def simulate(
+    second_result,
+    *,
+    tool_when="between",
+    first_confirmed=True,
+    turn_reason="completed",
+    final_text=TEXT,
+    replace_first_result=False,
+    separate_event=False,
+    config=None,
+):
+    plugin = ToolReplyDedupe(SimpleNamespace(), config)
+    event = Event()
+    run = SimpleNamespace(run_end_reason=turn_reason)
+    await plugin.on_agent_begin(event, run)
+    if tool_when == "before":
+        await finish_tool(plugin, event)
+
+    first_result = reply(Plain(TEXT))
+    event.set_result(first_result)
+    await plugin.before_send(event)
+    assert first_result.chain == [Plain(TEXT)]
+    if first_confirmed:
+        if replace_first_result:
+            event.set_result(reply(Plain(TEXT)))
+        event.result.chain.insert(0, Reply(id="42"))
+        await plugin.after_send(event)
+    event.clear_result()
+    if tool_when in {"between", "error"}:
+        await finish_tool(plugin, event, error=tool_when == "error")
+
+    if separate_event:
+        event = Event()
+        run = SimpleNamespace(run_end_reason=turn_reason)
+        await plugin.on_agent_begin(event, run)
+        await finish_tool(plugin, event)
+
+    await plugin.on_agent_done(
+        event, run, LLMResponse(role="assistant", completion_text=final_text)
+    )
+    event.set_result(second_result)
+    await plugin.before_send(event)
+    return event.get_result()
+
+
+def test_matching_final_reply_after_video_tool_is_dropped():
+    result = asyncio.run(simulate(reply(At(qq=21), Plain(f"  {TEXT}\n"))))
+    assert result is None or result.chain == []
+
+
+def test_suppression_log_identifies_tool_without_recording_body(monkeypatch):
+    plugin_logger = Mock()
+    monkeypatch.setattr("main.logger", plugin_logger)
+
+    asyncio.run(simulate(reply(Plain(TEXT)), config={"debug_logging": True}))
+
+    messages = [call.args[0] for call in plugin_logger.info.call_args_list]
+    assert any(TOOL.name in msg and "42" in msg and "已跳过" in msg for msg in messages)
+    assert all(TEXT not in msg for msg in messages)
+
+
+def test_debug_logging_is_silent_for_normal_reply(monkeypatch):
+    plugin_logger = Mock()
+    monkeypatch.setattr("main.logger", plugin_logger)
+
+    asyncio.run(
+        simulate(reply(Plain(TEXT)), tool_when="never", config={"debug_logging": True})
+    )
+
+    plugin_logger.info.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"tool_when": "never"}, id="normal-reply"),
+        pytest.param({"tool_when": "before"}, id="tool-completed-before-both-replies"),
+        pytest.param({"tool_when": "error"}, id="tool-reported-failure"),
+        pytest.param({"first_confirmed": False}, id="first-send-unconfirmed"),
+        pytest.param({"replace_first_result": True}, id="different-result-confirmed"),
+        pytest.param({"separate_event": True}, id="separate-turn-same-session"),
+        pytest.param(
+            {"final_text": "模型最终回复不同"}, id="not-the-model-final-reply"
+        ),
+        pytest.param({"turn_reason": "cancelled"}, id="cancelled-turn"),
+        pytest.param({"config": {"enabled": False}}, id="disabled"),
+    ],
+)
+def test_matching_reply_is_kept_without_complete_deduplication_evidence(options):
+    second_result = reply(Plain(TEXT))
+    result = asyncio.run(simulate(second_result, **options))
+    assert result is second_result
+    assert result.chain == [Plain(TEXT)]
+
+
+@pytest.mark.parametrize(
+    ("components", "content_type"),
+    [
+        pytest.param(
+            [Plain(TEXT + "。视频已经上传。")],
+            ResultContentType.LLM_RESULT,
+            id="new-text",
+        ),
+        pytest.param(
+            [Plain(TEXT), Video("test.mp4")], ResultContentType.LLM_RESULT, id="media"
+        ),
+        pytest.param(
+            [At(qq=22), Plain(TEXT)],
+            ResultContentType.LLM_RESULT,
+            id="different-mention",
+        ),
+        pytest.param(
+            [Plain(TEXT)], ResultContentType.GENERAL_RESULT, id="ordinary-plugin-reply"
+        ),
+        pytest.param([Plain(TEXT)], ResultContentType.STREAMING_RESULT, id="streaming"),
+        pytest.param(
+            [Plain(TEXT)], ResultContentType.STREAMING_FINISH, id="streaming-finish"
+        ),
+    ],
+)
+def test_non_duplicate_result_is_left_untouched(components, content_type):
+    second_result = reply(*components, content_type=content_type)
+    result = asyncio.run(simulate(second_result))
+    assert result is second_result
+    assert result.chain == components
