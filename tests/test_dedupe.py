@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 from astrbot.api.event import MessageEventResult, ResultContentType
-from astrbot.api.message_components import At, Plain, Reply, Video
+from astrbot.api.message_components import At, Image, Plain, Reply, Video
 from astrbot.api.provider import LLMResponse
 from mcp.types import CallToolResult
 
@@ -65,6 +65,7 @@ async def simulate(
     turn_reason="completed",
     final_text=TEXT,
     replace_first_result=False,
+    decorate_first_with_image=False,
     separate_event=False,
     config=None,
 ):
@@ -83,6 +84,8 @@ async def simulate(
         if replace_first_result:
             event.set_result(reply(Plain(TEXT)))
         event.result.chain.insert(0, Reply(id="42"))
+        if decorate_first_with_image:
+            event.result.chain.append(Image.fromURL("https://example.com/card.png"))
         await plugin.after_send(event)
     event.clear_result()
     if tool_when in {"between", "error"}:
@@ -104,6 +107,11 @@ async def simulate(
 
 def test_matching_final_reply_after_video_tool_is_dropped():
     result = asyncio.run(simulate(reply(At(qq=21), Plain(f"  {TEXT}\n"))))
+    assert result is None or result.chain == []
+
+
+def test_sent_text_is_confirmed_when_skin_adds_an_image():
+    result = asyncio.run(simulate(reply(Plain(TEXT)), decorate_first_with_image=True))
     assert result is None or result.chain == []
 
 

@@ -171,9 +171,9 @@ class ToolReplyDedupe(Star):
         if result is not candidate.result:
             return
         state.pending = None
-        if plain_body(result.chain, event.get_sender_id()) == candidate.text:
-            state.sent = candidate
-            if state.completed_tools:
-                self._diagnostic(event, f"已确认发送正文（{len(candidate.text)} 字符）")
-        elif state.completed_tools:
-            self._diagnostic(event, "发送装饰改变了正文或添加了媒体 · 不作为去重依据")
+        state.sent = candidate
+        if state.completed_tools:
+            self._diagnostic(
+                event,
+                f"AstrBot 已确认首条回复发送（原始正文 {len(candidate.text)} 字符）",
+            )
