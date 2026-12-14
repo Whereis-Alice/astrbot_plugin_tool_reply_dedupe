@@ -66,6 +66,7 @@ async def simulate(
     final_text=TEXT,
     replace_first_result=False,
     decorate_first_with_image=False,
+    clear_result_before_confirmation=False,
     separate_event=False,
     config=None,
 ):
@@ -86,6 +87,9 @@ async def simulate(
         event.result.chain.insert(0, Reply(id="42"))
         if decorate_first_with_image:
             event.result.chain.append(Image.fromURL("https://example.com/card.png"))
+        if clear_result_before_confirmation:
+            event.clear_result()
+            await finish_tool(plugin, event)
         await plugin.after_send(event)
     event.clear_result()
     if tool_when in {"between", "error"}:
@@ -158,6 +162,36 @@ def test_matching_reply_is_kept_without_complete_deduplication_evidence(options)
     result = asyncio.run(simulate(second_result, **options))
     assert result is second_result
     assert result.chain == [Plain(TEXT)]
+
+
+def test_tool_clears_shared_result_before_first_send_is_confirmed():
+    result = asyncio.run(
+        simulate(reply(Plain(TEXT)), clear_result_before_confirmation=True)
+    )
+    assert result is None or result.chain == []
+
+
+def test_other_task_cannot_confirm_the_pending_reply():
+    async def scenario():
+        plugin = ToolReplyDedupe(SimpleNamespace())
+        event = Event()
+        run = SimpleNamespace(run_end_reason="completed")
+        await plugin.on_agent_begin(event, run)
+        event.set_result(reply(Plain(TEXT)))
+        await plugin.before_send(event)
+        event.clear_result()
+
+        await finish_tool(plugin, event)
+        await asyncio.create_task(plugin.after_send(event))
+        await plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text=TEXT)
+        )
+        final = reply(Plain(TEXT))
+        event.set_result(final)
+        await plugin.before_send(event)
+        assert final.chain == [Plain(TEXT)]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(

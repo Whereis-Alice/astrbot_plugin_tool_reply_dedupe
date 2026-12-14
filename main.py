@@ -1,4 +1,6 @@
+import asyncio
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from astrbot.api import FunctionTool, logger
@@ -25,6 +27,7 @@ class ReplyCandidate:
     result: MessageEventResult
     text: str
     completed_tools: int
+    task_id: int
 
 
 @dataclass
@@ -146,20 +149,30 @@ class ToolReplyDedupe(Star):
             # the earlier reply entered decoration (delivery may finish later).
             state.final_text = ""
             if previous is None:
-                self._diagnostic(event, "首条正文没有可确认的发送记录 · 保留最终回复")
+                self._diagnostic(event, "本轮此前没有已确认的候选回复 · 放行最终回复")
             elif previous.text != text:
                 self._diagnostic(event, "最终正文有变化 · 保留")
             elif previous.completed_tools == state.completed_tools:
                 self._diagnostic(event, "两条正文之间没有新的工具完成记录 · 保留")
             else:
                 result.chain.clear()
+                fingerprint = sha256(text.encode("utf-8")).hexdigest()[:12]
                 logger.info(
                     f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 工具 {state.last_tool}"
-                    f" · 已跳过重复的最终回复（{len(text)} 字符）"
+                    f" · 已跳过重复的最终回复（{len(text)} 字符） · 摘要 {fingerprint}"
                 )
                 return
         if text:
-            state.pending = ReplyCandidate(result, text, state.completed_tools)
+            state.pending = ReplyCandidate(
+                result, text, state.completed_tools, id(asyncio.current_task())
+            )
+            if state.completed_tools:
+                fingerprint = sha256(text.encode("utf-8")).hexdigest()[:12]
+                self._diagnostic(
+                    event,
+                    f"待发送候选 · {len(text)} 字符 · 摘要 {fingerprint}"
+                    f" · 已完成工具 {state.completed_tools} 次",
+                )
 
     @filter.after_message_sent(priority=1000)
     async def after_send(self, event: AstrMessageEvent) -> None:
@@ -167,13 +180,23 @@ class ToolReplyDedupe(Star):
         if state is None or state.pending is None:
             return
         candidate = state.pending
-        result = event.get_result()
-        if result is not candidate.result:
+        if candidate.task_id != id(asyncio.current_task()):
+            self._diagnostic(event, "发送完成回调来自其他任务 · 保留待确认候选")
             return
+        result = event.get_result()
+        if result is not None and result is not candidate.result:
+            self._diagnostic(event, "发送完成回调对应其他结果 · 保留待确认候选")
+            return
+        # Tools execute alongside output delivery. MainAgentHooks.on_tool_end
+        # clears the shared result while RespondStage still holds its local copy.
+        # The successful send callback on this pipeline task confirms that copy.
         state.pending = None
         state.sent = candidate
         if state.completed_tools:
+            fingerprint = sha256(candidate.text.encode("utf-8")).hexdigest()[:12]
             self._diagnostic(
                 event,
-                f"AstrBot 已确认首条回复发送（原始正文 {len(candidate.text)} 字符）",
+                f"AstrBot 已确认候选回复发送（原始正文 {len(candidate.text)} 字符）"
+                f" · 摘要 {fingerprint}"
+                + (" · 工具回调已清空共享结果" if result is None else ""),
             )

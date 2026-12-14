@@ -1,7 +1,7 @@
 name: astrbot_plugin_tool_reply_dedupe
 display_name: 工具回复去重
 desc: 跳过同一轮工具调用后重复发送的纯文字最终回复。
-version: v1.0.1
+version: v1.0.2
 author: Whereis-Alice
 repo: https://github.com/Whereis-Alice/astrbot_plugin_tool_reply_dedupe
 astrbot_version: ">=4.30.4,<5"
