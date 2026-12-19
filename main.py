@@ -1,7 +1,8 @@
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import TYPE_CHECKING
+from weakref import ReferenceType, ref
 
 from astrbot.api import FunctionTool, logger
 from astrbot.api.event import (
@@ -20,6 +21,11 @@ if TYPE_CHECKING:
 
 STATE_KEY = "astrbot_plugin_tool_reply_dedupe.state"
 LOG_PREFIX = "[工具回复去重]"
+SPLITTER = "astrbot_plugin_outputpro_split"
+# AstrBot 4.30 records a receipt here only after a successful current-session
+# send. Read the same evidence as RespondStage before any splitter emits text.
+DIRECT_RECEIPTS = "_send_message_to_user_current_session_plain_texts"
+DIRECT_TOOL = "send_message_to_user"
 
 
 @dataclass
@@ -27,12 +33,18 @@ class ReplyCandidate:
     result: MessageEventResult
     text: str
     completed_tools: int
-    task_id: int
+    task: ReferenceType[asyncio.Task]
+    split_chain: list[BaseMessageComponent] | None = None
+    split_source: str = ""
+    cleared_by_tool: bool = False
+    restored_tail: str = ""
 
 
 @dataclass
 class TurnState:
     run_context_id: int
+    receipt_offset: int = 0
+    direct_texts: set[str] = field(default_factory=set)
     completed_tools: int = 0
     last_tool: str = ""
     pending: ReplyCandidate | None = None
@@ -40,22 +52,35 @@ class TurnState:
     final_text: str = ""
 
 
-def plain_body(chain: list[BaseMessageComponent], sender_id: str) -> str:
-    """Accept one plain text component, with optional reply formatting."""
-    text = ""
+def plain_body(
+    chain: list[BaseMessageComponent], sender_id: str, *, split_packet: bool = False
+) -> str:
+    """Only the splitter's remaining packet may contain multiple Plain tokens."""
+    parts = []
     for part in chain:
         if isinstance(part, Plain):
-            body = part.text.strip()
-            if body and text:
+            if not split_packet and not part.text.strip():
+                continue
+            if parts and not split_packet:
                 return ""
-            text = text or body
+            parts.append(part.text)
         elif not (
             isinstance(part, Reply)
             or isinstance(part, At)
             and str(part.qq) == sender_id
         ):
             return ""
-    return text
+    return "".join(parts).strip()
+
+
+def is_split_tail(source: str, tail: str) -> bool:
+    # Only for checking a remaining packet, never for comparing two replies.
+    # Splitters trim boundary whitespace and sentence punctuation.
+    def key(text: str) -> str:
+        return "".join(text.split()).rstrip(".,，。;；:：、")
+
+    whole, suffix = key(source), key(tail)
+    return bool(suffix and len(suffix) < len(whole) and whole.endswith(suffix))
 
 
 class ToolReplyDedupe(Star):
@@ -73,14 +98,66 @@ class ToolReplyDedupe(Star):
         if self.debug_logging:
             logger.info(f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · {detail}")
 
+    @staticmethod
+    def _receipts(event: AstrMessageEvent) -> list:
+        receipts = event.get_extra(DIRECT_RECEIPTS)
+        return receipts if isinstance(receipts, list) else []
+
+    @staticmethod
+    def _cancelled(event: AstrMessageEvent) -> bool:
+        return bool(
+            event.is_stopped()
+            or event.get_extra("agent_user_aborted")
+            or event.get_extra("agent_stop_requested")
+        )
+
+    def _keep_unsent_tail(
+        self,
+        event: AstrMessageEvent,
+        candidate: ReplyCandidate,
+        result: MessageEventResult,
+    ) -> bool:
+        """Use the normal final delivery for the missing tail, never initiate a retry."""
+        tail = candidate.restored_tail
+        if (
+            not tail
+            or candidate.task() is not asyncio.current_task()
+            or self._cancelled(event)
+            or candidate.result.is_stopped()
+            or candidate.result.type is not None
+            or candidate.result.result_content_type != ResultContentType.LLM_RESULT
+            or plain_body(
+                candidate.result.chain, event.get_sender_id(), split_packet=True
+            )
+            != tail
+            or not is_split_tail(candidate.text, tail)
+        ):
+            return False
+        # Preserve the new reply's quote and mention. Do not mutate any Plain
+        # shared with agent history, or replay attachments from earlier hooks.
+        for index, component in enumerate(result.chain):
+            if isinstance(component, Plain) and component.text.strip():
+                result.chain[index] = Plain(tail)
+                logger.info(
+                    f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 末段未确认"
+                    f" · 最终回复仅补末段（{len(tail)} 字符）"
+                    f" · 摘要 {sha256(candidate.text.encode('utf-8')).hexdigest()[:12]}"
+                )
+                return True
+        return False
+
     @filter.on_agent_begin()
     async def on_agent_begin(
         self, event: AstrMessageEvent, run_context: object
     ) -> None:
         if self.enabled:
-            event.set_extra(STATE_KEY, TurnState(id(run_context)))
+            event.set_extra(
+                STATE_KEY,
+                TurnState(id(run_context), receipt_offset=len(self._receipts(event))),
+            )
 
-    @filter.on_llm_tool_respond()
+    # Observe Core's clear_result before other tool hooks can await or replace it.
+    @filter.on_llm_tool_respond(priority=1000)
     async def on_tool_respond(
         self,
         event: AstrMessageEvent,
@@ -96,6 +173,24 @@ class ToolReplyDedupe(Star):
             return
         state.completed_tools += 1
         state.last_tool = tool.name
+        if tool.name == DIRECT_TOOL:
+            receipts = self._receipts(event)
+            for body in receipts[state.receipt_offset :]:
+                if isinstance(body, str) and body.strip():
+                    state.direct_texts.add(body.strip())
+            state.receipt_offset = max(state.receipt_offset, len(receipts))
+        pending = state.pending
+        if (
+            pending is not None
+            and pending.split_chain is not None
+            and event.get_result() is None
+            and pending.task() is not None
+            and pending.task() is not asyncio.current_task()
+        ):
+            # MainAgentHooks cleared the shared result while another task was
+            # sending segments. Do not expose the full reply to parallel tools.
+            pending.cleared_by_tool = True
+            self._diagnostic(event, "分段期间工具回调清空了共享结果 · 等待核验末段")
         self._diagnostic(
             event, f"工具 {tool.name} 已完成 · 本轮已完成 {state.completed_tools} 次"
         )
@@ -142,29 +237,50 @@ class ToolReplyDedupe(Star):
 
         text = plain_body(result.chain, event.get_sender_id())
         previous = state.sent
+        unconfirmed = state.pending
         state.sent = None
         state.pending = None
-        if text and text == state.final_text:
+        if state.final_text:
             # Evaluate the final reply once, using the completion count from before
             # the earlier reply entered decoration (delivery may finish later).
-            state.final_text = ""
-            if previous is None:
-                self._diagnostic(event, "本轮此前没有已确认的候选回复 · 放行最终回复")
+            final, state.final_text = state.final_text, ""
+            if text != final:
+                self._diagnostic(event, "最终消息含其他组件或已改写 · 保留")
+                return
+            if text in state.direct_texts:
+                reason = "工具已直发当前会话"
+                tool_name = DIRECT_TOOL
+            elif previous is None:
+                if (
+                    unconfirmed is not None
+                    and unconfirmed.text == text
+                    and self._keep_unsent_tail(event, unconfirmed, result)
+                ):
+                    return
+                if unconfirmed is not None:
+                    self._diagnostic(event, "前一条候选未收到发送确认 · 放行最终回复")
+                else:
+                    self._diagnostic(event, "本轮无先前候选 · 正常发送最终回复")
+                return
             elif previous.text != text:
                 self._diagnostic(event, "最终正文有变化 · 保留")
+                return
             elif previous.completed_tools == state.completed_tools:
                 self._diagnostic(event, "两条正文之间没有新的工具完成记录 · 保留")
-            else:
-                result.chain.clear()
-                fingerprint = sha256(text.encode("utf-8")).hexdigest()[:12]
-                logger.info(
-                    f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 工具 {state.last_tool}"
-                    f" · 已跳过重复的最终回复（{len(text)} 字符） · 摘要 {fingerprint}"
-                )
                 return
-        if text:
+            else:
+                reason = "候选发送已确认"
+                tool_name = state.last_tool
+            result.chain.clear()
+            fingerprint = sha256(text.encode("utf-8")).hexdigest()[:12]
+            logger.info(
+                f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 工具 {tool_name}"
+                f" · {reason} · 已跳过重复的最终回复（{len(text)} 字符） · 摘要 {fingerprint}"
+            )
+            return
+        if text and (task := asyncio.current_task()) is not None:
             state.pending = ReplyCandidate(
-                result, text, state.completed_tools, id(asyncio.current_task())
+                result, text, state.completed_tools, ref(task)
             )
             if state.completed_tools:
                 fingerprint = sha256(text.encode("utf-8")).hexdigest()[:12]
@@ -174,13 +290,75 @@ class ToolReplyDedupe(Star):
                     f" · 已完成工具 {state.completed_tools} 次",
                 )
 
+    # OutputProSplit runs at priority 15. It sends all but the last segment
+    # directly and mutates the original chain in place. Bracket just that step.
+    @filter.on_decorating_result(priority=16)
+    async def before_split(self, event: AstrMessageEvent) -> None:
+        state = self._state(event)
+        candidate = state.pending if state else None
+        if (
+            candidate is None
+            or candidate.task() is not asyncio.current_task()
+            or event.get_result() is not candidate.result
+        ):
+            return
+        source = plain_body(
+            candidate.result.chain, event.get_sender_id(), split_packet=True
+        )
+        if source:
+            candidate.split_chain = candidate.result.chain
+            candidate.split_source = source
+
+    @filter.on_decorating_result(priority=14)
+    async def after_split(self, event: AstrMessageEvent) -> None:
+        state = self._state(event)
+        candidate = state.pending if state else None
+        if candidate is None or candidate.task() is not asyncio.current_task():
+            return
+        chain, candidate.split_chain = candidate.split_chain, None
+        source, candidate.split_source = candidate.split_source, ""
+        if not candidate.cleared_by_tool or chain is None:
+            return
+        candidate.cleared_by_tool = False
+        result = candidate.result
+        if event.get_result() is not None or self._cancelled(event):
+            self._diagnostic(event, "结果已替换或事件已停止 · 不恢复末段")
+            return
+        lookup = getattr(self.context, "get_registered_star", None)
+        splitter = lookup(SPLITTER) if lookup else None
+        allowed = getattr(event, "plugins_name", None)
+        if (
+            not splitter
+            or not getattr(splitter, "activated", False)
+            or (allowed is not None and allowed != ["*"] and SPLITTER not in allowed)
+            or result.chain is not chain
+            or result.result_content_type != ResultContentType.LLM_RESULT
+            or result.type is not None
+            or result.is_stopped()
+        ):
+            self._diagnostic(event, "分段插件未启用或候选已改变 · 不恢复末段")
+            return
+        tail = plain_body(chain, event.get_sender_id(), split_packet=True)
+        if not is_split_tail(source, tail):
+            self._diagnostic(event, "无法确认剩余内容是原回复末段 · 保留最终回复")
+            return
+        # Rejoin the normal send pipeline. Only a successful after_send can
+        # confirm this candidate. Never send here or manufacture an acknowledgement.
+        candidate.restored_tail = tail
+        event.set_result(result)
+        logger.info(
+            f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 工具 {state.last_tool}"
+            f" · 已恢复待发末段（{len(tail)} 字符） · 等待发送确认"
+            f" · 摘要 {sha256(candidate.text.encode('utf-8')).hexdigest()[:12]}"
+        )
+
     @filter.after_message_sent(priority=1000)
     async def after_send(self, event: AstrMessageEvent) -> None:
         state = self._state(event)
         if state is None or state.pending is None:
             return
         candidate = state.pending
-        if candidate.task_id != id(asyncio.current_task()):
+        if candidate.task() is not asyncio.current_task():
             self._diagnostic(event, "发送完成回调来自其他任务 · 保留待确认候选")
             return
         result = event.get_result()
