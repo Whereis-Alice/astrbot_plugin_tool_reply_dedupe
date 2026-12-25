@@ -224,3 +224,84 @@ def test_non_duplicate_result_is_left_untouched(components, content_type):
     result = asyncio.run(simulate(second_result))
     assert result is second_result
     assert result.chain == components
+
+
+def test_near_duplicate_final_reply_is_dropped_by_default():
+    first = "又是藤真拓哉画的同人图，你还专门强调是白Q形态\n裙摆都掀成这样了你跟我说是在看光美？\n这不就是纯纯的涩图吗"
+    second = "又是藤真拓哉画的露露卡同人图，你还专门强调是白Q形态\n裙摆都掀成这样了你跟我说是在看光美？\n这不就是纯纯的涩图吗"
+
+    async def scenario():
+        plugin = ToolReplyDedupe(SimpleNamespace())
+        event = Event()
+        run = SimpleNamespace(run_end_reason="completed")
+        await plugin.on_agent_begin(event, run)
+
+        event.set_result(reply(Plain(first)))
+        await plugin.before_send(event)
+        await plugin.after_send(event)
+        event.clear_result()
+        await finish_tool(plugin, event)
+
+        await plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text=second)
+        )
+        final_result = reply(Plain(second))
+        event.set_result(final_result)
+        await plugin.before_send(event)
+        return final_result
+
+    result = asyncio.run(scenario())
+    assert result.chain == []
+
+
+def test_near_duplicate_is_kept_when_threshold_is_strict_exact():
+    first = "又是藤真拓哉画的同人图，你还专门强调是白Q形态，裙摆都掀成这样了你跟我说是在看光美？"
+    second = "又是藤真拓哉画的露露卡同人图，你还专门强调是白Q形态，裙摆都掀成这样了你跟我说是在看光美？"
+
+    async def scenario():
+        plugin = ToolReplyDedupe(SimpleNamespace(), {"similarity_threshold": 1.0})
+        event = Event()
+        run = SimpleNamespace(run_end_reason="completed")
+        await plugin.on_agent_begin(event, run)
+
+        event.set_result(reply(Plain(first)))
+        await plugin.before_send(event)
+        await plugin.after_send(event)
+        event.clear_result()
+        await finish_tool(plugin, event)
+
+        await plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text=second)
+        )
+        final_result = reply(Plain(second))
+        event.set_result(final_result)
+        await plugin.before_send(event)
+        return final_result
+
+    result = asyncio.run(scenario())
+    assert result.chain == [Plain(second)]
+
+
+def test_short_text_with_different_wording_is_not_fuzzy_dropped():
+    async def scenario():
+        plugin = ToolReplyDedupe(SimpleNamespace())
+        event = Event()
+        run = SimpleNamespace(run_end_reason="completed")
+        await plugin.on_agent_begin(event, run)
+
+        event.set_result(reply(Plain("好耶收到啦")))
+        await plugin.before_send(event)
+        await plugin.after_send(event)
+        event.clear_result()
+        await finish_tool(plugin, event)
+
+        await plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text="好耶发完啦")
+        )
+        final_result = reply(Plain("好耶发完啦"))
+        event.set_result(final_result)
+        await plugin.before_send(event)
+        return final_result
+
+    result = asyncio.run(scenario())
+    assert result.chain == [Plain("好耶发完啦")]

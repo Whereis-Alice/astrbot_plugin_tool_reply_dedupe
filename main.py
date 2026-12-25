@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from hashlib import sha256
 from typing import TYPE_CHECKING
 from weakref import ReferenceType, ref
@@ -83,11 +84,64 @@ def is_split_tail(source: str, tail: str) -> bool:
     return bool(suffix and len(suffix) < len(whole) and whole.endswith(suffix))
 
 
+DEFAULT_SIMILARITY_THRESHOLD = 0.85
+MIN_SIMILARITY_THRESHOLD = 0.5
+MIN_FUZZY_LENGTH = 8
+PUNCTUATION_TO_STRIP = " \t\r\n.,，。!！?？;；:：、~～…·\"'“”‘’()（）[]【】"
+
+
+def normalize_for_compare(text: str) -> str:
+    """Normalize whitespace and common punctuation for same-turn duplicate checks."""
+    return "".join(ch for ch in text if ch not in PUNCTUATION_TO_STRIP).lower()
+
+
+def text_similarity(first: str, second: str) -> float:
+    """Return exact 1.0 for identical normalized text, or SequenceMatcher ratio."""
+    if first == second:
+        return 1.0
+    left = normalize_for_compare(first)
+    right = normalize_for_compare(second)
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    return SequenceMatcher(None, left, right).ratio()
+
+
+def is_duplicate_text(first: str, second: str, threshold: float) -> tuple[bool, float]:
+    """Check whether two replies in the same turn are exact or near-duplicate."""
+    if first == second:
+        return True, 1.0
+    ratio = text_similarity(first, second)
+    if threshold >= 1.0:
+        return False, ratio
+    left_len = len(normalize_for_compare(first))
+    right_len = len(normalize_for_compare(second))
+    if min(left_len, right_len) < MIN_FUZZY_LENGTH:
+        return ratio >= 1.0, ratio
+    return ratio >= threshold, ratio
+
+
+def _parse_similarity_threshold(raw: object) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_SIMILARITY_THRESHOLD
+    if value < MIN_SIMILARITY_THRESHOLD:
+        return MIN_SIMILARITY_THRESHOLD
+    if value > 1.0:
+        return 1.0
+    return value
+
+
 class ToolReplyDedupe(Star):
     def __init__(self, context: Context, config: dict | None = None) -> None:
         super().__init__(context)
         settings = config if config is not None else {}
         self.enabled = settings.get("enabled", True)
+        self.similarity_threshold = _parse_similarity_threshold(
+            settings.get("similarity_threshold", DEFAULT_SIMILARITY_THRESHOLD)
+        )
         self.debug_logging = settings.get("debug_logging", False)
 
     def _state(self, event: AstrMessageEvent) -> TurnState | None:
@@ -97,6 +151,20 @@ class ToolReplyDedupe(Star):
     def _diagnostic(self, event: AstrMessageEvent, detail: str) -> None:
         if self.debug_logging:
             logger.info(f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · {detail}")
+
+    def _match_direct_texts(
+        self, direct_texts: set[str], text: str
+    ) -> tuple[bool, float]:
+        if text in direct_texts:
+            return True, 1.0
+        best_ratio = 0.0
+        for sent in direct_texts:
+            matched, ratio = is_duplicate_text(sent, text, self.similarity_threshold)
+            if ratio > best_ratio:
+                best_ratio = ratio
+            if matched:
+                return True, ratio
+        return False, best_ratio
 
     @staticmethod
     def _receipts(event: AstrMessageEvent) -> list:
@@ -247,29 +315,47 @@ class ToolReplyDedupe(Star):
             if text != final:
                 self._diagnostic(event, "最终消息含其他组件或已改写 · 保留")
                 return
-            if text in state.direct_texts:
-                reason = "工具已直发当前会话"
+            direct_match, direct_ratio = self._match_direct_texts(
+                state.direct_texts, text
+            )
+            if direct_match:
+                reason = (
+                    "工具已直发当前会话"
+                    if direct_ratio >= 1.0
+                    else f"工具已直发当前会话（相似度 {direct_ratio:.2f}）"
+                )
                 tool_name = DIRECT_TOOL
             elif previous is None:
-                if (
-                    unconfirmed is not None
-                    and unconfirmed.text == text
-                    and self._keep_unsent_tail(event, unconfirmed, result)
-                ):
-                    return
                 if unconfirmed is not None:
+                    unconfirmed_match, _ = is_duplicate_text(
+                        unconfirmed.text, text, self.similarity_threshold
+                    )
+                    if unconfirmed_match and self._keep_unsent_tail(
+                        event, unconfirmed, result
+                    ):
+                        return
                     self._diagnostic(event, "前一条候选未收到发送确认 · 放行最终回复")
                 else:
                     self._diagnostic(event, "本轮无先前候选 · 正常发送最终回复")
-                return
-            elif previous.text != text:
-                self._diagnostic(event, "最终正文有变化 · 保留")
                 return
             elif previous.completed_tools == state.completed_tools:
                 self._diagnostic(event, "两条正文之间没有新的工具完成记录 · 保留")
                 return
             else:
-                reason = "候选发送已确认"
+                matched, ratio = is_duplicate_text(
+                    previous.text, text, self.similarity_threshold
+                )
+                if not matched:
+                    self._diagnostic(
+                        event,
+                        f"最终正文有变化（相似度 {ratio:.2f} < 阈值 {self.similarity_threshold:.2f}） · 保留",
+                    )
+                    return
+                reason = (
+                    "候选发送已确认"
+                    if ratio >= 1.0
+                    else f"候选发送已确认（近似重复，相似度 {ratio:.2f}）"
+                )
                 tool_name = state.last_tool
             result.chain.clear()
             fingerprint = sha256(text.encode("utf-8")).hexdigest()[:12]
