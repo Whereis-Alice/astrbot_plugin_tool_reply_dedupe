@@ -8,7 +8,7 @@ from astrbot.api.message_components import At, Image, Plain, Reply, Video
 from astrbot.api.provider import LLMResponse
 from mcp.types import CallToolResult
 
-from main import ToolReplyDedupe
+from main import DIRECT_RECEIPTS, ToolReplyDedupe
 
 TEXT = "视频渲染完成，请查收"
 TOOL = SimpleNamespace(name="send_message_to_user")
@@ -139,6 +139,54 @@ def test_debug_logging_is_silent_for_normal_reply(monkeypatch):
     )
 
     plugin_logger.info.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("0.95", 0.95),
+        (0.1, 0.5),
+        (2, 1.0),
+        (None, 0.85),
+        (True, 0.85),
+        ("NaN", 0.85),
+        (float("inf"), 0.85),
+    ],
+)
+def test_threshold_is_a_finite_number_in_the_supported_range(value, expected):
+    plugin = ToolReplyDedupe(SimpleNamespace(), {"similarity_threshold": value})
+    assert plugin.similarity_threshold == expected
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_direct_receipt_uses_same_guards_and_reports_real_reason(monkeypatch, changed):
+    log = Mock()
+    monkeypatch.setattr("main.logger", log)
+    body = "已经为你准备好详细的预览图，请查收附件。"
+    text = body.replace("详细的", "") + ("原图另发。" if changed else "")
+
+    async def scenario():
+        plugin = ToolReplyDedupe(SimpleNamespace(), {"debug_logging": True})
+        event = Event()
+        run = SimpleNamespace(run_end_reason="completed")
+        await plugin.on_agent_begin(event, run)
+        event.set_extra(DIRECT_RECEIPTS, ["另一个工具结果", body])
+        await finish_tool(plugin, event)
+        await plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text=text)
+        )
+        event.set_result(reply(Plain(text)))
+        await plugin.before_send(event)
+        assert event.get_result().chain == ([Plain(text)] if changed else [])
+
+    asyncio.run(scenario())
+    records = "\n".join(call.args[0] for call in log.info.call_args_list)
+    assert body not in records and text not in records
+    if changed:
+        assert "直发回执" in records and "新增" in records and "保留" in records
+        assert "无先前候选" not in records
+    else:
+        assert "工具已直发当前会话" in records and "已跳过" in records
 
 
 @pytest.mark.parametrize(

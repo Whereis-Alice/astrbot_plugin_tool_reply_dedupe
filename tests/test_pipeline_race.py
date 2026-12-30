@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from astrbot.api.event import MessageChain, MessageEventResult, ResultContentType
@@ -219,6 +219,83 @@ def test_normal_repeated_reply_without_tools_remains_visible(monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["confirmed", "ordinary", "error", "unconfirmed", "strict", "media", "new-info"],
+)
+def test_shortened_final_is_decided_before_the_splitter_sends(monkeypatch, case):
+    async def scenario():
+        event, plugin, run, hooks, respond, callbacks = await harness(monkeypatch)
+        plugin.debug_logging = True
+        log = Mock()
+        monkeypatch.setattr("main.logger", log)
+        if case == "strict":
+            plugin.similarity_threshold = 1.0
+        head = "这张图已经排好了，下一步再看细节"
+        tail = "来，先给你看看预览图，看完记得收好原图，先放进收藏夹里吧"
+        shorter = "看完记得收好原图，就放进收藏夹里吧"
+        if case == "new-info":
+            shorter += "。原图另发"
+        first, final = f"{head}。\n{tail}。", f"{head}。\n{shorter}。"
+        image = Image.fromURL("https://example.org/preview.png")
+        processed = []
+
+        async def split(ev):
+            result = ev.get_result()
+            if not result.chain:
+                return
+            body = ev._outline_chain(result.chain)
+            processed.append(body)
+            await ev.send(MessageChain(chain=[Plain(head)]))
+            if body == first:
+                result.chain[:] = [Plain(tail), image]
+                ev.fail_next_send = case == "unconfirmed"
+            else:
+                result.chain[0] = Plain(shorter)
+
+        decorate = await decorate_pipeline(monkeypatch, plugin, split)
+        event.set_result(llm_result(first))
+        async for _ in decorate.process(event):
+            pass
+        await respond.process(event)
+        expected = [head] if case == "unconfirmed" else [head, tail]
+        assert event.sent == expected
+        if case != "ordinary":
+            await hooks.on_tool_end(
+                run, TOOL, {}, CallToolResult(content=[], isError=case == "error")
+            )
+        await hooks.on_agent_done(
+            run, LLMResponse(role="assistant", completion_text=final)
+        )
+        result = llm_result(final)
+        if case == "media":
+            result.chain.append(image)
+        original_chain = result.chain
+        event.set_result(result)
+        async for _ in decorate.process(event):
+            pass
+        await respond.process(event)
+
+        logs = "\n".join(call.args[0] for call in log.info.call_args_list)
+        assert head not in logs and shorter not in logs and tail not in logs
+        if case == "confirmed":
+            assert processed == [first]
+            assert original_chain == [Plain(final)]
+            assert callbacks.count(EventType.OnAfterMessageSentEvent) == 1
+            assert "已确认候选回复发送" in logs and "已跳过" in logs
+            assert "0.845070" in logs and "0.967742" in logs
+            assert "0.85 <" not in logs
+        else:
+            assert processed == [first, final]
+            expected += [head, shorter]
+            assert "已跳过" not in logs
+        if case == "ordinary":
+            log.info.assert_not_called()
+        assert event.sent == expected
+
+    asyncio.run(scenario())
+
+
 async def decorate_pipeline(monkeypatch, plugin, split):
     """Run the actual decorator loop (including its post-hook result lookup)."""
     stage = decorate_stage.ResultDecorateStage()
@@ -330,12 +407,14 @@ def test_tool_clears_result_during_direct_segments(
         )
         final = llm_result(LONG)
         final.chain.insert(0, At(qq=21))
+        original = final.chain
         event.set_result(final)
         async for _ in decorate.process(event):
             pass
         if fail_tail:
             assert isinstance(final.chain[0], At)
             assert event._outline_chain(final.chain) == SEGMENTS[-1]
+            assert event._outline_chain(original) == LONG
         await respond.process(event)
         assert event.sent == SEGMENTS
         assert callbacks.count(EventType.OnAfterMessageSentEvent) == 1
