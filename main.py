@@ -1,9 +1,8 @@
 import asyncio
 import math
-from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import TYPE_CHECKING
-from weakref import ReferenceType, ref
+from weakref import ref
 
 from astrbot.api import FunctionTool, logger
 from astrbot.api.event import (
@@ -12,14 +11,34 @@ from astrbot.api.event import (
     ResultContentType,
     filter,
 )
-from astrbot.api.message_components import At, BaseMessageComponent, Plain, Reply
+from astrbot.api.message_components import Image
 from astrbot.api.provider import LLMResponse
 from astrbot.api.star import Context, Star
 
 if __package__:
-    from .reply_match import Match, compare
+    from .delivery import (
+        ReplyCandidate,
+        SentReply,
+        TurnState,
+        is_split_tail,
+        plain_body,
+        replace_body,
+        same_sentence,
+    )
+    from .reply_match import Match, SplitProof, compare
+    from .turn_evidence import message_count, tool_evidence
 else:  # Standalone entry point used by the offline pipeline tests.
-    from reply_match import Match, compare
+    from delivery import (
+        ReplyCandidate,
+        SentReply,
+        TurnState,
+        is_split_tail,
+        plain_body,
+        replace_body,
+        same_sentence,
+    )
+    from reply_match import Match, SplitProof, compare
+    from turn_evidence import message_count, tool_evidence
 
 if TYPE_CHECKING:
     from mcp.types import CallToolResult
@@ -34,63 +53,12 @@ DIRECT_RECEIPTS = "_send_message_to_user_current_session_plain_texts"
 DIRECT_TOOL = "send_message_to_user"
 
 
-@dataclass
-class ReplyCandidate:
-    result: MessageEventResult
-    text: str
-    completed_tools: int
-    task: ReferenceType[asyncio.Task]
-    split_chain: list[BaseMessageComponent] | None = None
-    split_source: str = ""
-    cleared_by_tool: bool = False
-    restored_tail: str = ""
-
-
-@dataclass
-class TurnState:
-    run_context_id: int
-    receipt_offset: int = 0
-    direct_texts: set[str] = field(default_factory=set)
-    completed_tools: int = 0
-    last_tool: str = ""
-    pending: ReplyCandidate | None = None
-    sent: ReplyCandidate | None = None
-    final_text: str = ""
-
-
-def plain_body(
-    chain: list[BaseMessageComponent], sender_id: str, *, split_packet: bool = False
-) -> str:
-    """Only the splitter's remaining packet may contain multiple Plain tokens."""
-    parts = []
-    for part in chain:
-        if isinstance(part, Plain):
-            if not split_packet and not part.text.strip():
-                continue
-            if parts and not split_packet:
-                return ""
-            parts.append(part.text)
-        elif not (
-            isinstance(part, Reply)
-            or isinstance(part, At)
-            and str(part.qq) == sender_id
-        ):
-            return ""
-    return "".join(parts).strip()
-
-
-def is_split_tail(source: str, tail: str) -> bool:
-    # Only for checking a remaining packet, never for comparing two replies.
-    # Splitters trim boundary whitespace and sentence punctuation.
-    def key(text: str) -> str:
-        return "".join(text.split()).rstrip(".,，。;；:：、")
-
-    whole, suffix = key(source), key(tail)
-    return bool(suffix and len(suffix) < len(whole) and whole.endswith(suffix))
-
-
 DEFAULT_SIMILARITY_THRESHOLD = 0.85
 MIN_SIMILARITY_THRESHOLD = 0.5
+
+
+def _fingerprint(text: str) -> str:
+    return sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def _parse_similarity_threshold(raw: object) -> float:
@@ -112,6 +80,7 @@ class ToolReplyDedupe(Star):
         super().__init__(context)
         settings = config if config is not None else {}
         self.enabled = settings.get("enabled", True)
+        self.trim_repeated_segments = settings.get("trim_repeated_segments", True)
         self.similarity_threshold = _parse_similarity_threshold(
             settings.get("similarity_threshold", DEFAULT_SIMILARITY_THRESHOLD)
         )
@@ -172,20 +141,13 @@ class ToolReplyDedupe(Star):
             or not is_split_tail(candidate.text, tail)
         ):
             return False
-        # Preserve the new reply's quote and mention. Do not mutate any Plain
-        # shared with agent history, or replay attachments from earlier hooks.
-        for index, component in enumerate(result.chain):
-            if isinstance(component, Plain) and component.text.strip():
-                chain = result.chain.copy()
-                chain[index] = Plain(tail)
-                result.chain = chain
-                logger.info(
-                    f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 末段未确认"
-                    f" · 最终回复仅补末段（{len(tail)} 字符）"
-                    f" · 摘要 {sha256(candidate.text.encode('utf-8')).hexdigest()[:12]}"
-                )
-                return True
-        return False
+        replace_body(result, tail)
+        logger.info(
+            f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 末段未确认"
+            f" · 最终回复仅补末段（{len(tail)} 字符）"
+            f" · 摘要 {_fingerprint(candidate.text)}"
+        )
+        return True
 
     @filter.on_agent_begin()
     async def on_agent_begin(
@@ -194,7 +156,11 @@ class ToolReplyDedupe(Star):
         if self.enabled:
             event.set_extra(
                 STATE_KEY,
-                TurnState(id(run_context), receipt_offset=len(self._receipts(event))),
+                TurnState(
+                    id(run_context),
+                    message_offset=message_count(run_context),
+                    receipt_offset=len(self._receipts(event)),
+                ),
             )
 
     # Observe Core's clear_result before other tool hooks can await or replace it.
@@ -209,7 +175,10 @@ class ToolReplyDedupe(Star):
         state = self._state(event)
         if state is None:
             return
-        if tool_result is None or getattr(tool_result, "isError", False):
+        state.last_tool_failed = tool_result is None or bool(
+            getattr(tool_result, "isError", False)
+        )
+        if state.last_tool_failed:
             self._diagnostic(event, f"工具 {tool.name} 未返回成功结果")
             return
         state.completed_tools += 1
@@ -245,11 +214,10 @@ class ToolReplyDedupe(Star):
         self, event: AstrMessageEvent, run_context: object, response: LLMResponse | None
     ) -> None:
         state = self._state(event)
-        if (
-            state is None
-            or state.run_context_id != id(run_context)
-            or not state.completed_tools
-        ):
+        if state is None or state.run_context_id != id(run_context):
+            return
+        if not state.completed_tools:
+            event.set_extra(STATE_KEY, None)
             return
         if (
             getattr(run_context, "run_end_reason", None) != "completed"
@@ -259,6 +227,14 @@ class ToolReplyDedupe(Star):
         ):
             self._diagnostic(event, "Agent 没有正常完成的最终助手回复")
             return
+        if state.last_tool_failed:
+            self._diagnostic(event, "最后一次工具执行未成功 · 保留")
+            return
+        evidence = tool_evidence(run_context, state.message_offset, state.last_tool)
+        if evidence.followed_up:
+            self._diagnostic(event, "本轮出现新的用户输入 · 保留")
+            return
+        state.narrations = evidence.narrations
         if response.result_chain:
             state.final_text = plain_body(
                 response.result_chain.chain, event.get_sender_id()
@@ -281,71 +257,115 @@ class ToolReplyDedupe(Star):
             return
 
         text = plain_body(result.chain, event.get_sender_id())
-        previous = state.sent
-        unconfirmed = state.pending
-        state.sent = None
-        state.pending = None
-        if state.final_text:
-            # Evaluate the final reply once, using the completion count from before
-            # the earlier reply entered decoration (delivery may finish later).
-            final, state.final_text = state.final_text, ""
-            if text != final:
-                self._diagnostic(event, "最终消息含其他组件或已改写 · 保留")
-                return
-            direct = self._match_direct_texts(state.direct_texts, text)
-            if direct and direct.duplicate:
-                match = direct
-                reason = "工具已直发当前会话"
-                tool_name = DIRECT_TOOL
-            elif previous is None:
-                if unconfirmed is not None:
-                    # Never replace an updated final answer with an older tail.
-                    if unconfirmed.text == text and self._keep_unsent_tail(
-                        event, unconfirmed, result
-                    ):
-                        return
-                    self._diagnostic(event, "前一条候选未收到发送确认 · 放行最终回复")
-                elif direct:
-                    self._diagnostic(
-                        event,
-                        f"直发回执 · {direct.describe(self.similarity_threshold)} · 保留",
-                    )
-                else:
-                    self._diagnostic(event, "本轮无先前候选 · 正常发送最终回复")
-                return
-            elif previous.completed_tools == state.completed_tools:
-                self._diagnostic(event, "两条正文之间没有新的工具完成记录 · 保留")
-                return
-            else:
-                match = compare(previous.text, text, self.similarity_threshold)
-                if not match.duplicate:
-                    self._diagnostic(
-                        event,
-                        f"候选发送已确认 · {match.describe(self.similarity_threshold)} · 保留",
-                    )
-                    return
-                reason = "候选发送已确认"
-                tool_name = state.last_tool
-            # The runner can still hold a reference to the original list.
-            result.chain = []
-            fingerprint = sha256(text.encode("utf-8")).hexdigest()[:12]
-            logger.info(
-                f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 工具 {tool_name}"
-                f" · {reason} · {match.describe(self.similarity_threshold)}"
-                f" · 已跳过重复的最终回复（{len(text)} 字符） · 摘要 {fingerprint}"
-            )
+        # Presentation runs independently of the Agent. Several tool messages
+        # may be queued when on_agent_done runs, including identical ones.
+        queued = (
+            state.final_text
+            and text
+            and state.presented < len(state.narrations)
+            and text == state.narrations[state.presented]
+        )
+        if state.final_text and not queued:
+            event.set_extra(STATE_KEY, None)
+            self._handle_final(event, state, result, text)
             return
+        if queued:
+            self._diagnostic(event, "核对到排队中的工具前正文 · 等待发送确认")
+        state.presented += 1
+        state.pending = None
+        state.sent = None
         if text and (task := asyncio.current_task()) is not None:
             state.pending = ReplyCandidate(
                 result, text, state.completed_tools, ref(task)
             )
-            if state.completed_tools:
-                fingerprint = sha256(text.encode("utf-8")).hexdigest()[:12]
+            if self.debug_logging and state.completed_tools:
+                fingerprint = _fingerprint(text)
                 self._diagnostic(
                     event,
                     f"待发送候选 · {len(text)} 字符 · 摘要 {fingerprint}"
                     f" · 已完成工具 {state.completed_tools} 次",
                 )
+
+    def _handle_final(
+        self,
+        event: AstrMessageEvent,
+        state: TurnState,
+        result: MessageEventResult,
+        text: str,
+    ) -> None:
+        previous, pending = state.sent, state.pending
+        if text != state.final_text:
+            self._diagnostic(event, "最终消息含其他组件或已改写 · 保留")
+            return
+        if result.is_stopped() or self._cancelled(event):
+            self._diagnostic(event, "事件已停止 · 不处理最终回复")
+            return
+
+        direct = self._match_direct_texts(state.direct_texts, text)
+        if direct and direct.duplicate:
+            match, reason, tool_name = direct, "工具已直发当前会话", DIRECT_TOOL
+        elif previous is None:
+            if pending:
+                if pending.text == text and self._keep_unsent_tail(
+                    event, pending, result
+                ):
+                    return
+                self._diagnostic(event, "前一条候选未收到发送确认 · 放行最终回复")
+            elif direct:
+                self._diagnostic(
+                    event,
+                    f"直发回执 · {direct.describe(self.similarity_threshold)} · 保留",
+                )
+            else:
+                self._diagnostic(event, "本轮无先前候选 · 正常发送最终回复")
+            return
+        else:
+            reason, tool_name = "候选发送已确认", state.last_tool
+            if previous.completed_tools == state.completed_tools:
+                if not state.narrations or previous.text != state.narrations[-1]:
+                    self._diagnostic(event, "两条正文之间没有新的工具完成记录 · 保留")
+                    return
+                reason += " · 本轮工具调用记录已核对"
+            match = compare(previous.text, text, self.similarity_threshold)
+            if not match.duplicate:
+                self._keep_update(event, result, previous, text, match, tool_name)
+                return
+
+        # Detach from any list shared with the runner. The empty chain passes
+        # through Core without a platform send or another confirmation hook.
+        result.chain = []
+        fingerprint = _fingerprint(text)
+        logger.info(
+            f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 工具 {tool_name}"
+            f" · {reason} · {match.describe(self.similarity_threshold)}"
+            f" · 已跳过重复的最终回复（{len(text)} 字符） · 摘要 {fingerprint}"
+        )
+
+    def _keep_update(
+        self,
+        event: AstrMessageEvent,
+        result: MessageEventResult,
+        previous: SentReply,
+        text: str,
+        match: Match,
+        tool_name: str,
+    ) -> None:
+        detail = match.describe(self.similarity_threshold)
+        if (
+            self.trim_repeated_segments
+            and self.similarity_threshold < 1.0
+            and previous.split
+            and (update := previous.split.remainder(text))
+        ):
+            replace_body(result, update)
+            logger.info(
+                f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 工具 {tool_name}"
+                f" · {detail} · 移除已确认的重复分段"
+                f" · 保留更新（{len(text)} → {len(update)} 字符）"
+                f" · 摘要 {_fingerprint(text)}"
+            )
+            return
+        self._diagnostic(event, f"候选发送已确认 · {detail} · 保留")
 
     # OutputProSplit runs at priority 15. It sends all but the last segment
     # directly and mutates the original chain in place. Bracket just that step.
@@ -359,12 +379,15 @@ class ToolReplyDedupe(Star):
             or event.get_result() is not candidate.result
         ):
             return
+        chain = candidate.result.chain
         source = plain_body(
-            candidate.result.chain, event.get_sender_id(), split_packet=True
+            chain, event.get_sender_id(), split_packet=True, allow_image=True
         )
-        if source:
-            candidate.split_chain = candidate.result.chain
+        if same_sentence(candidate.text, source):
+            candidate.attached_image = any(isinstance(part, Image) for part in chain)
+            candidate.split_chain = chain
             candidate.split_source = source
+            candidate.expected_packet = source
 
     @filter.on_decorating_result(priority=14)
     async def after_split(self, event: AstrMessageEvent) -> None:
@@ -374,12 +397,23 @@ class ToolReplyDedupe(Star):
             return
         chain, candidate.split_chain = candidate.split_chain, None
         source, candidate.split_source = candidate.split_source, ""
-        if not candidate.cleared_by_tool or chain is None:
+        if chain is None:
             return
-        candidate.cleared_by_tool = False
+        recover, candidate.cleared_by_tool = candidate.cleared_by_tool, False
         result = candidate.result
-        if event.get_result() is not None or self._cancelled(event):
-            self._diagnostic(event, "结果已替换或事件已停止 · 不恢复末段")
+        expected = None if recover else result
+        if event.get_result() is not expected or self._cancelled(event):
+            if recover:
+                self._diagnostic(event, "结果已替换或事件已停止 · 不恢复末段")
+            return
+        tail = plain_body(
+            chain, event.get_sender_id(), split_packet=True, allow_image=not recover
+        )
+        if not is_split_tail(source, tail) and (
+            recover or tail == source or not same_sentence(source, tail)
+        ):
+            if recover:
+                self._diagnostic(event, "无法确认剩余内容是原回复末段 · 保留最终回复")
             return
         lookup = getattr(self.context, "get_registered_star", None)
         splitter = lookup(SPLITTER) if lookup else None
@@ -393,11 +427,18 @@ class ToolReplyDedupe(Star):
             or result.type is not None
             or result.is_stopped()
         ):
-            self._diagnostic(event, "分段插件未启用或候选已改变 · 不恢复末段")
+            if recover:
+                self._diagnostic(event, "分段插件未启用或候选已改变 · 不恢复末段")
             return
-        tail = plain_body(chain, event.get_sender_id(), split_packet=True)
-        if not is_split_tail(source, tail):
-            self._diagnostic(event, "无法确认剩余内容是原回复末段 · 保留最终回复")
+        candidate.expected_packet = tail
+        if (
+            self.trim_repeated_segments
+            and source == candidate.text
+            and not candidate.attached_image
+            and not any(isinstance(part, Image) for part in chain)
+        ):
+            candidate.split = SplitProof.capture(source, tail)
+        if not recover:
             return
         # Rejoin the normal send pipeline. Only a successful after_send can
         # confirm this candidate. Never send here or manufacture an acknowledgement.
@@ -406,7 +447,7 @@ class ToolReplyDedupe(Star):
         logger.info(
             f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 工具 {state.last_tool}"
             f" · 已恢复待发末段（{len(tail)} 字符） · 等待发送确认"
-            f" · 摘要 {sha256(candidate.text.encode('utf-8')).hexdigest()[:12]}"
+            f" · 摘要 {_fingerprint(candidate.text)}"
         )
 
     @filter.after_message_sent(priority=1000)
@@ -426,22 +467,40 @@ class ToolReplyDedupe(Star):
         # clears the shared result while RespondStage still holds its local copy.
         # The successful send callback on this pipeline task confirms that copy.
         state.pending = None
-        state.sent = candidate
+        delivered = plain_body(
+            candidate.result.chain,
+            event.get_sender_id(),
+            split_packet=True,
+            allow_image=True,
+        )
+        if (
+            delivered != (candidate.expected_packet or candidate.text)
+            or candidate.result.is_stopped()
+            or candidate.result.type is not None
+            or candidate.result.result_content_type != ResultContentType.LLM_RESULT
+        ):
+            if state.completed_tools:
+                self._diagnostic(event, "实际发送内容与候选或分段不符 · 不确认原文")
+            return
+        state.sent = SentReply(
+            candidate.text, candidate.completed_tools, candidate.split
+        )
         if state.completed_tools:
-            self._log_confirmation(event, candidate, cleared=result is None)
+            self._log_confirmation(event, state.sent, cleared=result is None)
 
     def _log_confirmation(
         self,
         event: AstrMessageEvent,
-        candidate: ReplyCandidate,
+        candidate: SentReply,
         *,
         cleared: bool = False,
     ) -> None:
         if self.debug_logging:
-            fingerprint = sha256(candidate.text.encode("utf-8")).hexdigest()[:12]
+            fingerprint = _fingerprint(candidate.text)
             self._diagnostic(
                 event,
                 f"AstrBot 已确认候选回复发送（原始正文 {len(candidate.text)} 字符）"
                 f" · 摘要 {fingerprint}"
+                + (" · 已核对分段边界" if candidate.split else "")
                 + (" · 工具回调已清空共享结果" if cleared else ""),
             )

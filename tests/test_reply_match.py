@@ -4,7 +4,7 @@ from difflib import SequenceMatcher
 
 import pytest
 
-from reply_match import MAX_FUZZY_LENGTH, compare, normalize_for_compare
+from reply_match import MAX_FUZZY_LENGTH, SplitProof, compare, normalize_for_compare
 
 # Synthetic messages with the same edit positions as the reported split reply.
 HEAD = "这张图已经排好了，下一步再看细节。"
@@ -95,3 +95,114 @@ def test_long_text_keeps_linear_checks_without_sequence_matching(monkeypatch):
     assert compare(long_text, long_text, 1.0).duplicate
     assert compare(long_text, long_text + "。", 0.85).duplicate
     assert not compare(long_text, long_text + "补充", 0.85).duplicate
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("你明天去上海取回原件", "你明天去北京取回原件"),
+        ("你明天去南京取回原件", "你明天去北京取回原件"),
+        ("我约在南门见面再进去", "我约在北门见面再进去"),
+        ("你可以打开这个开关了", "你可以关掉这个开关了"),
+        ("你已经获得临时访问权限了", "你已经失去临时访问权限了"),
+        ("现在温度超过设定的限制了", "现在温度低于设定的限制了"),
+        ("打印安排在下周正常执行", "打印安排在本周正常执行"),
+        ("这道题的答案是甲请记住", "这道题的答案是乙请记住"),
+        ("现在文件是公开可查看的", "现在文件是私密可查看的"),
+        ("请把附件发给小周再确认", "请把附件发给小吴再确认"),
+        ("这边已经允许上传文件了", "这边已经禁止上传文件了"),
+        ("你可以现在提交这份申请", "你可以暂缓提交这份申请"),
+        ("设置为自动保存文档就好", "设置为手动保存文档就好"),
+        ("文件保存到了东区的目录", "文件保存到了西区的目录"),
+        ("今天真的可以提交了吗", "今天真的可以提交了吗？"),
+        ("请按原计划继续执行", "请按原计划停止执行"),
+        ("文件名是 Alice.txt", "文件名是 alice.txt"),
+        ("命令参数 mode=1", "命令参数 mode=2"),
+        ("今天的总价是三百元整", "今天的总价是四百元整"),
+        ("排队序号是第三位请留意", "排队序号是第五位请留意"),
+        ("这份数据需要留存七天", "这份数据需要留存九天"),
+        ("你确认后直接交给她就行", "你确认后直接交给他就行"),
+        ("选甲吧", "选乙吧"),
+        ("走东门", "走西门"),
+        ("向左", "向右"),
+    ],
+)
+def test_small_fact_changes_cannot_hide_in_a_long_message(old, new):
+    head = "我已经检查过你刚才给我的材料，下面是你还需要注意的部分。"
+    tail = "。后面的内容和之前完全相同，有什么问题随时联系我。"
+    left, right = head + old + tail, head + new + tail
+    assert SequenceMatcher(None, left, right).ratio() > 0.94
+    assert not compare(left, right, 0.85).duplicate
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["山脚下还有条小河。", "我查到的位置是山脚的小河。", "The view is nice. "],
+)
+def test_localized_rewording_can_repeat_even_with_unchanged_details(prefix):
+    left = prefix + "中间那片云雾环绕着山峰，旁边有几只小鸟轻轻地从湖面飞过。"
+    right = left.replace("云雾", "轻烟")
+    match = compare(left, right, 0.85)
+    assert match.duplicate
+    assert match.local_coverage == pytest.approx(9 / 11)
+    assert "多字改写相似度要求 0.9" in match.describe(0.85)
+    assert not compare(left, right, 0.99).duplicate
+    assert not compare(left, right, 1.0).duplicate
+
+
+@pytest.mark.parametrize(
+    "changed",
+    ["云雾笼罩着山峰", "整片都是云雾", "这片云雾", "云雾"],
+)
+def test_large_or_boundary_changes_in_a_clause_are_preserved(changed):
+    left = SENT + changed + "。" + TAIL
+    assert not compare(left, left.replace("云雾", "轻烟"), 0.85).duplicate
+
+
+def test_plain_english_capitalization_is_cosmetic_but_links_and_code_are_not():
+    assert compare("Thanks for your help.", "thanks for your help!", 0.85).duplicate
+    assert not compare("https://example.org/A", "https://example.org/a", 0.85).duplicate
+    assert not compare("run \x60Foo\x60 now", "run \x60foo\x60 now", 0.85).duplicate
+
+
+@pytest.mark.parametrize(
+    ("new", "expected"),
+    [
+        (HEAD + "今天上传失败了。", "今天上传失败了。"),
+        ("今天上传失败了。" + TAIL, "今天上传失败了。"),
+        (HEAD + TAIL + "文件位置有更新。", "文件位置有更新。"),
+        ("文件位置有更新。" + HEAD + TAIL, "文件位置有更新。"),
+        (HEAD + "今天上传失败了。" + TAIL, "今天上传失败了。"),
+        (HEAD + TAIL, None),
+        (HEAD, None),
+        (TAIL, None),
+        (HEAD + "。", None),
+        (HEAD + "https://example.org/", None),
+        ("这是新内容" + TAIL, None),
+        (HEAD + "打开 \x60code\x60", None),
+    ],
+)
+def test_segment_update_needs_exact_sentence_boundaries(new, expected):
+    partition = SplitProof.capture(HEAD + TAIL, TAIL.rstrip("。"))
+    assert partition is not None
+    assert partition.remainder(new) == expected
+
+
+def test_unpunctuated_last_packet_can_gain_a_sentence_stop_before_an_update():
+    source = HEAD + TAIL.rstrip("。")
+    partition = SplitProof.capture(source, TAIL.rstrip("。"))
+    assert partition is not None
+    assert (
+        partition.remainder(source + "。这里还有一条新进展。") == "这里还有一条新进展。"
+    )
+    assert partition.remainder(source + "继续确认") == TAIL.rstrip("。") + "继续确认"
+
+
+def test_split_capture_does_not_guess_offsets_or_trim_short_clips():
+    assert SplitProof.capture(HEAD + TAIL, "不存在的尾巴") is None
+    assert SplitProof.capture(HEAD + TAIL, TAIL[2:]) is None
+    assert SplitProof.capture(HEAD + TAIL, HEAD + TAIL) is None
+    assert SplitProof.capture("前段，后段", "后段") is None
+    split = SplitProof.capture("是的。\n好的。", "好的")
+    assert split is not None
+    assert split.remainder("是的。\n这是正文更新。") is None

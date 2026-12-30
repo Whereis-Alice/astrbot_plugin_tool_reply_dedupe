@@ -37,6 +37,9 @@ class Event:
     def clear_result(self):
         self.result = None
 
+    def is_stopped(self):
+        return False
+
     def get_sender_id(self):
         return "21"
 
@@ -66,9 +69,11 @@ async def simulate(
     final_text=TEXT,
     replace_first_result=False,
     decorate_first_with_image=False,
+    replace_first_body=False,
     clear_result_before_confirmation=False,
     separate_event=False,
     config=None,
+    stop=False,
 ):
     plugin = ToolReplyDedupe(SimpleNamespace(), config)
     event = Event()
@@ -84,6 +89,8 @@ async def simulate(
     if first_confirmed:
         if replace_first_result:
             event.set_result(reply(Plain(TEXT)))
+        if replace_first_body:
+            event.result.chain[:] = [Plain("实际发了另一条说明")]
         event.result.chain.insert(0, Reply(id="42"))
         if decorate_first_with_image:
             event.result.chain.append(Image.fromURL("https://example.com/card.png"))
@@ -105,6 +112,8 @@ async def simulate(
         event, run, LLMResponse(role="assistant", completion_text=final_text)
     )
     event.set_result(second_result)
+    if stop:
+        event.is_stopped = lambda: True
     await plugin.before_send(event)
     return event.get_result()
 
@@ -197,6 +206,8 @@ def test_direct_receipt_uses_same_guards_and_reports_real_reason(monkeypatch, ch
         pytest.param({"tool_when": "error"}, id="tool-reported-failure"),
         pytest.param({"first_confirmed": False}, id="first-send-unconfirmed"),
         pytest.param({"replace_first_result": True}, id="different-result-confirmed"),
+        pytest.param({"replace_first_body": True}, id="body-changed-in-place"),
+        pytest.param({"stop": True}, id="stopped-event"),
         pytest.param({"separate_event": True}, id="separate-turn-same-session"),
         pytest.param(
             {"final_text": "模型最终回复不同"}, id="not-the-model-final-reply"
@@ -274,60 +285,54 @@ def test_non_duplicate_result_is_left_untouched(components, content_type):
     assert result.chain == components
 
 
-def test_near_duplicate_final_reply_is_dropped_by_default():
-    first = "又是藤真拓哉画的同人图，你还专门强调是白Q形态\n裙摆都掀成这样了你跟我说是在看光美？\n这不就是纯纯的涩图吗"
-    second = "又是藤真拓哉画的露露卡同人图，你还专门强调是白Q形态\n裙摆都掀成这样了你跟我说是在看光美？\n这不就是纯纯的涩图吗"
-
+@pytest.mark.parametrize("error", [True, False])
+def test_last_tool_failure_disarms_prior_success(error):
     async def scenario():
+        event = Event()
+        run = SimpleNamespace(run_end_reason="completed")
         plugin = ToolReplyDedupe(SimpleNamespace())
-        event = Event()
-        run = SimpleNamespace(run_end_reason="completed")
         await plugin.on_agent_begin(event, run)
-
-        event.set_result(reply(Plain(first)))
+        event.set_result(reply(Plain(TEXT)))
         await plugin.before_send(event)
         await plugin.after_send(event)
-        event.clear_result()
         await finish_tool(plugin, event)
-
-        await plugin.on_agent_done(
-            event, run, LLMResponse(role="assistant", completion_text=second)
+        await plugin.on_tool_respond(
+            event, TOOL, {}, CallToolResult(content=[], isError=True) if error else None
         )
-        final_result = reply(Plain(second))
-        event.set_result(final_result)
+        await plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text=TEXT)
+        )
+        event.set_result(reply(Plain(TEXT)))
         await plugin.before_send(event)
-        return final_result
+        assert event.get_result().chain == [Plain(TEXT)]
 
-    result = asyncio.run(scenario())
-    assert result.chain == []
+    asyncio.run(scenario())
 
 
-def test_near_duplicate_is_kept_when_threshold_is_strict_exact():
-    first = "又是藤真拓哉画的同人图，你还专门强调是白Q形态，裙摆都掀成这样了你跟我说是在看光美？"
-    second = "又是藤真拓哉画的露露卡同人图，你还专门强调是白Q形态，裙摆都掀成这样了你跟我说是在看光美？"
+@pytest.mark.parametrize("threshold", [0.85, 1.0])
+def test_short_interior_insertion_and_strict_mode(threshold):
+    first = "这次画的插图看起来很漂亮，尤其是远处的小桥和河面上泛起的波纹。\n你是准备把这幅画挂到客厅吗？"
+    second = first.replace("插图", "风景类插图")
 
     async def scenario():
-        plugin = ToolReplyDedupe(SimpleNamespace(), {"similarity_threshold": 1.0})
+        plugin = ToolReplyDedupe(SimpleNamespace(), {"similarity_threshold": threshold})
         event = Event()
         run = SimpleNamespace(run_end_reason="completed")
         await plugin.on_agent_begin(event, run)
-
         event.set_result(reply(Plain(first)))
         await plugin.before_send(event)
         await plugin.after_send(event)
         event.clear_result()
         await finish_tool(plugin, event)
-
         await plugin.on_agent_done(
             event, run, LLMResponse(role="assistant", completion_text=second)
         )
-        final_result = reply(Plain(second))
-        event.set_result(final_result)
+        final = reply(Plain(second))
+        event.set_result(final)
         await plugin.before_send(event)
-        return final_result
+        assert final.chain == ([] if threshold < 1.0 else [Plain(second)])
 
-    result = asyncio.run(scenario())
-    assert result.chain == [Plain(second)]
+    asyncio.run(scenario())
 
 
 def test_short_text_with_different_wording_is_not_fuzzy_dropped():

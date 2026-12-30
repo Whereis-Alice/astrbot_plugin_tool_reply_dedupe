@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from astrbot.api.event import MessageChain, MessageEventResult, ResultContentType
-from astrbot.api.message_components import At, Image, Plain
+from astrbot.api.message_components import At, Image, Plain, Reply
 from astrbot.api.provider import LLMResponse
 from astrbot.core.astr_agent_runtime import hooks as runtime_hooks
 from astrbot.core.astr_agent_runtime.hooks import MainAgentHooks
@@ -145,10 +145,13 @@ async def split_before_respond(event, plugin, stage):
 
 async def finish_tool_while_tail_is_sending(event, plugin, run, hooks, stage):
     event.block_next_send = True
+    plugin.context.get_registered_star = lambda name: SimpleNamespace(activated=True)
 
     async def sending_pipeline():
         await plugin.before_send(event)
+        await plugin.before_split(event)
         event.get_result().chain[:] = [Plain(TAIL)]
+        await plugin.after_split(event)
         await stage.process(event)
 
     sending = asyncio.create_task(sending_pipeline())
@@ -221,7 +224,63 @@ def test_normal_repeated_reply_without_tools_remains_visible(monkeypatch):
 
 @pytest.mark.parametrize(
     "case",
-    ["confirmed", "ordinary", "error", "unconfirmed", "strict", "media", "new-info"],
+    ["confirmed", "unconfirmed", "other-at", "media", "tail-replaced", "mixed-text"],
+)
+def test_trim_preserves_routing_and_does_not_edit_shared_chains(monkeypatch, case):
+    async def scenario():
+        event, plugin, run, hooks, stage, _ = await harness(monkeypatch)
+        plugin.context.get_registered_star = lambda name: SimpleNamespace(
+            activated=True
+        )
+        head = "这部分的设置我已经核对过了。\n"
+        tail = "原来的开关暂时保持关闭。"
+        update = "已经打开了开关。"
+        event.set_result(llm_result(head + tail))
+        await plugin.before_send(event)
+        await plugin.before_split(event)
+        await event.send(MessageChain(chain=[Plain(head)]))
+        event.get_result().chain[:] = [Plain(tail)]
+        await plugin.after_split(event)
+        if case == "tail-replaced":
+            event.get_result().chain[:] = [Plain("别的说明。")]
+        event.fail_next_send = case == "unconfirmed"
+        await stage.process(event)
+        await hooks.on_tool_end(run, TOOL, {}, CallToolResult(content=[]))
+        await hooks.on_agent_done(
+            run, LLMResponse(role="assistant", completion_text=head + update)
+        )
+        result = llm_result(head + update)
+        header = [Reply(id="42"), At(qq=22 if case == "other-at" else 21)]
+        result.chain[:0] = header
+        if case == "media":
+            result.chain.append(Image.fromURL("https://example.org/test.png"))
+        elif case == "mixed-text":
+            result.chain.append(Plain("额外文字"))
+        original = result.chain
+        event.set_result(result)
+        await plugin.before_send(event)
+        assert original[2].text == head + update
+        if case == "confirmed":
+            assert result.chain == [*header, Plain(update)]
+            assert result.chain is not original
+        else:
+            assert result.chain is original
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "confirmed",
+        "attached-before-split",
+        "ordinary",
+        "error",
+        "unconfirmed",
+        "strict",
+        "media",
+        "new-info",
+    ],
 )
 def test_shortened_final_is_decided_before_the_splitter_sends(monkeypatch, case):
     async def scenario():
@@ -247,13 +306,19 @@ def test_shortened_final_is_decided_before_the_splitter_sends(monkeypatch, case)
             body = ev._outline_chain(result.chain)
             processed.append(body)
             await ev.send(MessageChain(chain=[Plain(head)]))
-            if body == first:
+            if body.rstrip("。") == first.rstrip("。"):
                 result.chain[:] = [Plain(tail), image]
                 ev.fail_next_send = case == "unconfirmed"
             else:
                 result.chain[0] = Plain(shorter)
 
-        decorate = await decorate_pipeline(monkeypatch, plugin, split)
+        async def attach(ev):
+            result = ev.get_result()
+            if case == "attached-before-split" and not processed:
+                result.chain[0].text = result.chain[0].text.rstrip("。")
+                result.chain.append(image)
+
+        decorate = await decorate_pipeline(monkeypatch, plugin, split, attach)
         event.set_result(llm_result(first))
         async for _ in decorate.process(event):
             pass
@@ -278,8 +343,8 @@ def test_shortened_final_is_decided_before_the_splitter_sends(monkeypatch, case)
 
         logs = "\n".join(call.args[0] for call in log.info.call_args_list)
         assert head not in logs and shorter not in logs and tail not in logs
-        if case == "confirmed":
-            assert processed == [first]
+        if case in {"confirmed", "attached-before-split"}:
+            assert processed == [first if case == "confirmed" else first.rstrip("。")]
             assert original_chain == [Plain(final)]
             assert callbacks.count(EventType.OnAfterMessageSentEvent) == 1
             assert "已确认候选回复发送" in logs and "已跳过" in logs
@@ -296,7 +361,7 @@ def test_shortened_final_is_decided_before_the_splitter_sends(monkeypatch, case)
     asyncio.run(scenario())
 
 
-async def decorate_pipeline(monkeypatch, plugin, split):
+async def decorate_pipeline(monkeypatch, plugin, split, attach=None):
     """Run the actual decorator loop (including its post-hook result lookup)."""
     stage = decorate_stage.ResultDecorateStage()
     config = {
@@ -337,7 +402,14 @@ async def decorate_pipeline(monkeypatch, plugin, split):
         SimpleNamespace(
             handler_module_path="test", handler_name=fn.__name__, handler=fn
         )
-        for fn in (plugin.before_send, plugin.before_split, split, plugin.after_split)
+        for fn in (
+            plugin.before_send,
+            attach,
+            plugin.before_split,
+            split,
+            plugin.after_split,
+        )
+        if fn is not None
     ]
     monkeypatch.setattr(
         decorate_stage,
