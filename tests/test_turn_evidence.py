@@ -77,3 +77,16 @@ def test_user_steering_is_a_boundary_even_if_the_core_marks_it_as_continued(cont
         ]
     )
     assert tool_evidence(ctx, 0, "label") == TurnEvidence(followed_up=True)
+
+
+@pytest.mark.parametrize("last_text", ["", None, [NS(type="image_url")]])
+def test_failed_tool_cannot_borrow_an_earlier_promise(last_text):
+    ctx = NS(
+        messages=[
+            call("earlier text"),
+            Result("a"),
+            call(last_text, call_id="b"),
+            Result("b"),
+        ]
+    )
+    assert tool_evidence(ctx, 0, "label", require_latest=True) == TurnEvidence()

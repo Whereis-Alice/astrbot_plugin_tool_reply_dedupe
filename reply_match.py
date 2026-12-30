@@ -16,6 +16,15 @@ _PUNCTUATION = str.maketrans("", "", ".,，。!！?？;；:：、~～…·\"'“
 _BREAK = re.compile(r"[\r\n.,，。!！?？;；:：、…]+")
 _FIELD_BREAK = re.compile(r"[\r\n.,，。!！?？;；…]+")
 _VERBATIM = ("\x60", "~~~", "://", "|", "=", "\\")
+# A time adverb is interchangeable only in the bot's own immediate promise.
+# Allow a single change and require identical text on both sides of it.
+_PROMISE = re.compile(
+    r"(?:^|[，,。！!；;\r\n])[ \t]*我"
+    r"(?P<when>(?:现在|马上|立刻|立马|立即)就?|这就)"
+    r"(?=(?:把(?:图片|文件|原图|资料|附件))?(?:发送?|传)给"
+    r"|给[你您][发传]|帮[你您][查找发传]|去[查找]|[查找]一下)"
+)
+_QUOTED_OR_QUESTION = ("?", "？", "“", "”", "「", "」", "『", "』", '"', "'")
 # Compare these *before* stripping punctuation. A decimal point, a URL path,
 # or a single negation can change a tool result without changing its ratio much.
 _DETAIL = re.compile(
@@ -31,7 +40,8 @@ _DETAIL = re.compile(
 )
 _FIELD = re.compile(
     r"地址|地点|位置|目的地|出发地|收件人|联系人|账号|账号名|姓名|密码|订单|票价"
-    r"|金额|余额|价格|状态|版本|日期|时间|收款|付款|(?:发|送|寄|转|交)给"
+    r"|金额|余额|价格|状态|版本|日期|时间|收款|付款|[发送寄转交传]给"
+    r"|给[你我他她它您][发传]|帮[你我他她它您][查找发传]"
     r"|前往|到达|出发|约在|位于|去往|去[\u4e00-\u9fff]{2}|(?:发|送|寄|转|保存)到"
     r"|答案|结论|序号|编号|设置为|权限|命令|参数|文件名|目录|路径"
 )
@@ -67,6 +77,22 @@ class Match:
 
 def normalize_for_compare(text: str) -> str:
     return "".join(text.translate(_PUNCTUATION).split()).lower()
+
+
+def _same_promise(sent: str, final: str) -> bool:
+    if "我" not in sent or abs(len(sent) - len(final)) > 1:
+        return False
+    first = _PROMISE.search(sent)
+    if first is None or any(mark in sent for mark in _QUOTED_OR_QUESTION):
+        return False
+    second = _PROMISE.match(final, first.start())
+    if second is None:
+        return False
+    return (
+        first.start("when") == second.start("when")
+        and sent[: first.start("when")] == final[: second.start("when")]
+        and sent[first.end() :] == final[second.end() :]
+    )
 
 
 def _details(text: str) -> list[str]:
@@ -192,17 +218,23 @@ def _local_coverage(
     )
 
 
-def compare(sent: str, final: str, threshold: float) -> Match:
-    """Only a shorter final reply can benefit from directional coverage."""
+def compare(
+    sent: str, final: str, threshold: float, *, allow_fuzzy: bool = True
+) -> Match:
+    """Compare in delivery order. After a tool error only accept proven repeats."""
     if sent == final:
         return Match(True, "正文一致", 1.0)
     if threshold >= 1.0:
         return Match(False, "严格模式下正文不同")
+    if any(mark in sent or mark in final for mark in _VERBATIM):
+        return Match(False, "链接、代码或表格仅核对原文")
+    if max(len(sent), len(final)) <= MAX_FUZZY_LENGTH and _same_promise(sent, final):
+        return Match(True, "同一动作仅即时表达不同")
+    if not allow_fuzzy:
+        return Match(False, "工具报错后正文有其他变化")
     left, right = normalize_for_compare(sent), normalize_for_compare(final)
     if not left or not right:
         return Match(False, "规范化后正文为空")
-    if any(mark in sent or mark in final for mark in _VERBATIM):
-        return Match(False, "链接、代码或表格仅核对原文")
     if _details(sent) != _details(final):
         return Match(False, "数值、链接或关键状态变化")
     if ("?" in sent or "？" in sent) != ("?" in final or "？" in final):

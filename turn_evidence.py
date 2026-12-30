@@ -38,7 +38,9 @@ def _new_user_input(message: object) -> bool:
     )
 
 
-def tool_evidence(run_context: object, start: int, last_tool: str) -> TurnEvidence:
+def tool_evidence(
+    run_context: object, start: int, last_tool: str, *, require_latest: bool = False
+) -> TurnEvidence:
     """Find ordered tool-call narrations appended by this Agent run.
 
     A fast tool can finish while its preceding message is still in the Core
@@ -80,7 +82,11 @@ def tool_evidence(run_context: object, start: int, last_tool: str) -> TurnEviden
         ):
             return TurnEvidence()
         results.clear()
+        text = _narration(message)
+        if latest and require_latest and not text:
+            # A silent failed call must not borrow an earlier tool's text.
+            return TurnEvidence()
         latest = False
-        if text := _narration(message):
+        if text:
             narrations.append(text)
     return TurnEvidence(tuple(reversed(narrations)))

@@ -206,3 +206,73 @@ def test_split_capture_does_not_guess_offsets_or_trim_short_clips():
     split = SplitProof.capture("是的。\n好的。", "好的")
     assert split is not None
     assert split.remainder("是的。\n这是正文更新。") is None
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("我现在就发给你", "我马上就发给你"),
+        ("稍等，我立即给你传文件。", "稍等，我这就给你传文件。"),
+        ("我现在帮你查天气。", "我立刻就帮你查天气。"),
+        ("我马上就去找。", "我立马去找。"),
+        ("我这就查一下。", "我现在就查一下。"),
+        ("我马上把原图发送给你。", "我现在就把原图发送给你。"),
+        ("我现在就帮您发一下。", "我马上帮您发一下。"),
+    ],
+)
+def test_equivalent_promises_need_no_sequence_alignment(monkeypatch, first, second):
+    def slow_path(*args, **kwargs):
+        pytest.fail("known immediate promises must use only the linear check")
+
+    monkeypatch.setattr("reply_match.SequenceMatcher", slow_path)
+    for left, right in [(first, second), (second, first)]:
+        for fuzzy in (False, True):
+            decision = compare(left, right, 0.85, allow_fuzzy=fuzzy)
+            assert decision.duplicate and "即时表达" in decision.reason
+            assert not compare(left, right, 1.0, allow_fuzzy=fuzzy).duplicate
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "我明天就发给你。",
+        "我十分钟后就发给你。",
+        "我马上就发给别人。",
+        "我现在已经发给你。",
+        "我现在不能发给你。",
+        "我现在就发给你了。",
+        "我马上就发给你两张。",
+        "我马上就发给你，上传失败了。",
+        "我马上就发给你？",
+        "我马上就发给你。\n请重新选择收件人。",
+    ],
+)
+def test_nearby_facts_cannot_change_in_a_promise(changed):
+    before = HEAD + "我现在就发给你。" + TAIL
+    after = HEAD + changed + TAIL
+    assert not compare(before, after, 0.85, allow_fuzzy=False).duplicate
+    assert not compare(before, after, 0.85).duplicate
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "我现在就发给你？",
+        "你现在就发给我。",
+        "我现在就发给你，还是晚点发？",
+        "引文“我现在就发给你”。",
+        "我现在就发给你。\nhttps://example.org",
+        "我现在就发给你。\n\x60print(1)\x60",
+        "我现在就发给你。\n我现在就去查。",
+    ],
+)
+def test_reported_failure_does_not_enable_general_fuzzy_matching(monkeypatch, body):
+    def slow_path(*args, **kwargs):
+        pytest.fail("no generic fuzzy comparison after a reported error")
+
+    monkeypatch.setattr("reply_match.SequenceMatcher", slow_path)
+    assert not compare(
+        body, body.replace("现在", "马上"), 0.85, allow_fuzzy=False
+    ).duplicate
+    assert compare(body, body, 0.85, allow_fuzzy=False).duplicate
+    assert not compare(SENT, FINAL, 0.85, allow_fuzzy=False).duplicate

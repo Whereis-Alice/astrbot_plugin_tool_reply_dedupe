@@ -22,11 +22,16 @@ HEAD = "远处的山看起来更清晰了，中间那片云雾环绕着山峰，
 TAIL = "光从云层里面透出来照在河面上，你准备把这张照片挂到客厅的哪一面墙上？"
 FIRST = HEAD + "。\n" + TAIL
 REWORD = FIRST.replace("云雾", "轻烟")
+INTRO = "需要的资料已经整理好了"
+PROMISE = "请稍等，我现在就发给你"
+PROMISED = INTRO + "。\n" + PROMISE
+IMMEDIATE = PROMISED.replace("现在", "马上")
 
 
 class ScriptedProvider(Provider):
-    def __init__(self, final, introductions):
+    def __init__(self, final, introductions, gate=None):
         super().__init__({}, {})
+        self.gate = gate
         calls = [
             LLMResponse(
                 role="assistant",
@@ -51,7 +56,12 @@ class ScriptedProvider(Provider):
         return ["offline"]
 
     async def text_chat(self, **kwargs):
-        return next(self.answers)
+        response = next(self.answers)
+        if self.gate and not response.tools_call_name:
+            started, release = self.gate
+            started.set()
+            await release.wait()
+        return response
 
     async def text_chat_stream(self, **kwargs):
         raise AssertionError("unexpected streaming request")
@@ -75,6 +85,7 @@ async def run_turn(
     if strict:
         plugin.similarity_threshold = 1.0
     ready, done = asyncio.Event(), asyncio.Event()
+    model_started, resume_model = asyncio.Event(), asyncio.Event()
     queue = asyncio.Queue()
     context = ContextWrapper(context=SimpleNamespace(event=event))
     runner = ToolLoopAgentRunner()
@@ -95,7 +106,11 @@ async def run_turn(
         )
 
     await runner.reset(
-        provider=ScriptedProvider(final, introductions),
+        provider=ScriptedProvider(
+            final,
+            introductions,
+            (model_started, resume_model) if timing == "late" else None,
+        ),
         request=ProviderRequest(
             prompt="Review this photo", func_tool=ToolSet(tools=[tool])
         ),
@@ -129,9 +144,11 @@ async def run_turn(
             return
         head, tail = body.split("。\n", 1)
         await ev.send(MessageChain(chain=[At(qq=21), Plain(head)]))
-        if timing == "during" and len(ev.sent) == 1:
+        if timing in {"during", "late"} and len(ev.sent) == 1:
             ready.set()
-            await done.wait()
+            # Clear the pending result while splitting. The final answer may
+            # already exist or may arrive after the decorator has returned.
+            await (model_started if timing == "late" else done).wait()
             assert ev.get_result() is None
         result.chain[:] = [Plain(tail)]
 
@@ -146,6 +163,7 @@ async def run_turn(
                 pass
             await respond.process(event)
             event.clear_result()
+            resume_model.set()
             if timing == "after":
                 ready.set()
     assert context.run_end_reason == "completed"
@@ -235,3 +253,76 @@ def test_user_can_request_a_repeat_during_the_same_run(monkeypatch, timing):
     )
     assert sent == [HEAD, TAIL, HEAD, TAIL]
     assert confirmations == 2
+
+
+@pytest.mark.parametrize("timing", ["after", "queued", "during", "late"])
+@pytest.mark.parametrize("error", [True, False])
+@pytest.mark.parametrize("trim", [True, False])
+@pytest.mark.parametrize("final", [PROMISED, IMMEDIATE], ids=["exact", "same-promise"])
+def test_proven_repeat_even_when_the_tool_reports_an_error(
+    monkeypatch, timing, error, trim, final
+):
+    log = Mock()
+    monkeypatch.setattr("main.logger", log)
+    sent, confirmations = asyncio.run(
+        asyncio.wait_for(
+            run_turn(
+                monkeypatch,
+                timing,
+                final,
+                introductions=(PROMISED,),
+                error=error,
+                trim=trim,
+            ),
+            timeout=5,
+        )
+    )
+    assert sent == [INTRO, PROMISE]
+    assert confirmations == 1
+    records = "\n".join(call.args[0] for call in log.info.call_args_list)
+    assert "已跳过重复" in records or "仅补末段" in records
+    if error:
+        assert "工具 update_label 报错" in records and "已完成 1 次" not in records
+    assert all(s not in records for s in (INTRO, PROMISE, "tool-private-payload"))
+
+
+@pytest.mark.parametrize("timing", ["after", "queued", "during", "late"])
+@pytest.mark.parametrize(
+    "update",
+    ["上传失败，等网络恢复后再试", "请稍等，我明天就发给你", "请稍等，我马上就发给他"],
+)
+def test_real_updates_are_preserved_even_during_failed_split(
+    monkeypatch, timing, update
+):
+    sent, _ = asyncio.run(
+        asyncio.wait_for(
+            run_turn(
+                monkeypatch,
+                timing,
+                INTRO + "。\n" + update,
+                introductions=(PROMISED,),
+                error=True,
+            ),
+            timeout=5,
+        )
+    )
+    assert sent[-1] == update
+    assert sent.count(update) == 1
+
+
+@pytest.mark.parametrize("options", [{"strict": True}, {"steer": True}])
+def test_strict_mode_or_follow_up_keeps_the_new_promise(monkeypatch, options):
+    sent, _ = asyncio.run(
+        asyncio.wait_for(
+            run_turn(
+                monkeypatch,
+                "after",
+                IMMEDIATE,
+                introductions=(PROMISED,),
+                error=True,
+                **options,
+            ),
+            timeout=5,
+        )
+    )
+    assert sent == [INTRO, PROMISE, INTRO, PROMISE.replace("现在", "马上")]

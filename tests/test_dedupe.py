@@ -309,6 +309,92 @@ def test_last_tool_failure_disarms_prior_success(error):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("first_outcome", [True, None])
+def test_failed_direct_send_cannot_contribute_a_receipt_to_a_later_call(first_outcome):
+    async def scenario():
+        event = Event()
+        run = SimpleNamespace(run_end_reason="completed")
+        plugin = ToolReplyDedupe(SimpleNamespace())
+        await plugin.on_agent_begin(event, run)
+        event.set_extra(DIRECT_RECEIPTS, [TEXT])
+        await plugin.on_tool_respond(
+            event,
+            TOOL,
+            {},
+            CallToolResult(content=[], isError=True) if first_outcome else None,
+        )
+        await finish_tool(plugin, event)
+        await plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text=TEXT)
+        )
+        event.set_result(reply(Plain(TEXT)))
+        await plugin.before_send(event)
+        assert event.get_result().chain == [Plain(TEXT)]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-result",
+        "unconfirmed",
+        "wrong-call",
+        "different-body",
+        "other-at",
+        "media",
+    ],
+)
+def test_failure_does_not_suppress_text_with_incomplete_evidence(case):
+    async def scenario():
+        text = "我现在就发给你。"
+        final = text.replace("现在", "马上")
+        event = Event()
+        run = SimpleNamespace(run_end_reason="completed", messages=[])
+        plugin = ToolReplyDedupe(SimpleNamespace())
+        await plugin.on_agent_begin(event, run)
+        event.set_result(reply(Plain(text)))
+        await plugin.before_send(event)
+        if case != "unconfirmed":
+            await plugin.after_send(event)
+        event.clear_result()
+        run.messages.extend(
+            [
+                SimpleNamespace(
+                    role="assistant",
+                    content=text if case != "different-body" else "其他工具的消息",
+                    tool_calls=[SimpleNamespace(id="call", function=TOOL)],
+                ),
+                SimpleNamespace(
+                    role="tool",
+                    tool_call_id="other" if case == "wrong-call" else "call",
+                ),
+            ]
+        )
+        await plugin.on_tool_respond(
+            event,
+            TOOL,
+            {},
+            None
+            if case == "missing-result"
+            else CallToolResult(content=[], isError=True),
+        )
+        await plugin.on_agent_done(
+            event, run, LLMResponse(role="assistant", completion_text=final)
+        )
+        output = reply(Plain(final))
+        if case == "media":
+            output.chain.append(Image.fromURL("https://example.org/a.png"))
+        if case == "other-at":
+            output.chain.insert(0, At(qq=22))
+        event.set_result(output)
+        original = list(output.chain)
+        await plugin.before_send(event)
+        assert output.chain == original
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("threshold", [0.85, 1.0])
 def test_short_interior_insertion_and_strict_mode(threshold):
     first = "这次画的插图看起来很漂亮，尤其是远处的小桥和河面上泛起的波纹。\n你是准备把这幅画挂到客厅吗？"

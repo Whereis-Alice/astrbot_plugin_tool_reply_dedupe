@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+from typing import Literal
 from weakref import ReferenceType
 
 from astrbot.api.event import MessageEventResult
@@ -13,6 +14,9 @@ else:
     from reply_match import SplitProof
 
 
+ToolOutcome = Literal["success", "error"]
+
+
 @dataclass
 class ReplyCandidate:
     result: MessageEventResult
@@ -22,9 +26,9 @@ class ReplyCandidate:
     split_chain: list[BaseMessageComponent] | None = None
     split_source: str = ""
     attached_image: bool = False
-    cleared_by_tool: bool = False
+    interrupted_by: ToolOutcome | None = None
     expected_packet: str = ""
-    restored_tail: str = ""
+    unconfirmed_tail: str = ""
     split: SplitProof | None = None
 
 
@@ -43,7 +47,7 @@ class TurnState:
     direct_texts: set[str] = field(default_factory=set)
     completed_tools: int = 0
     last_tool: str = ""
-    last_tool_failed: bool = False
+    last_outcome: ToolOutcome | None = None
     pending: ReplyCandidate | None = None
     sent: SentReply | None = None
     presented: int = 0

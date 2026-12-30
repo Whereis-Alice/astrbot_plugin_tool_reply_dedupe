@@ -126,7 +126,7 @@ class ToolReplyDedupe(Star):
         result: MessageEventResult,
     ) -> bool:
         """Use the normal final delivery for the missing tail, never initiate a retry."""
-        tail = candidate.restored_tail
+        tail = candidate.unconfirmed_tail
         if (
             not tail
             or candidate.task() is not asyncio.current_task()
@@ -175,39 +175,48 @@ class ToolReplyDedupe(Star):
         state = self._state(event)
         if state is None:
             return
-        state.last_tool_failed = tool_result is None or bool(
-            getattr(tool_result, "isError", False)
-        )
-        if state.last_tool_failed:
-            self._diagnostic(event, f"工具 {tool.name} 未返回成功结果")
-            return
-        state.completed_tools += 1
         state.last_tool = tool.name
-        if state.completed_tools == 1 and state.sent is not None:
-            # The candidate can be sent well before the first tool finishes.
-            # Defer this diagnostic so ordinary replies remain silent.
-            self._log_confirmation(event, state.sent)
+        first_callback = state.last_outcome is None
+        if tool_result is None:
+            state.last_outcome = None
+        elif getattr(tool_result, "isError", False):
+            state.last_outcome = "error"
+        else:
+            state.last_outcome = "success"
+            state.completed_tools += 1
         if tool.name == DIRECT_TOOL:
             receipts = self._receipts(event)
-            for body in receipts[state.receipt_offset :]:
-                if isinstance(body, str) and body.strip():
-                    state.direct_texts.add(body.strip())
+            if state.last_outcome == "success":
+                for body in receipts[state.receipt_offset :]:
+                    if isinstance(body, str) and body.strip():
+                        state.direct_texts.add(body.strip())
             state.receipt_offset = max(state.receipt_offset, len(receipts))
+        if state.last_outcome is None:
+            self._diagnostic(event, f"工具 {tool.name} 未返回结果 · 保留")
+            return
+        if first_callback and state.sent is not None:
+            # Defer this diagnostic so ordinary replies remain silent.
+            self._log_confirmation(event, state.sent)
         pending = state.pending
         if (
             pending is not None
             and pending.split_chain is not None
+            and pending.interrupted_by is None
             and event.get_result() is None
             and pending.task() is not None
             and pending.task() is not asyncio.current_task()
         ):
             # MainAgentHooks cleared the shared result while another task was
             # sending segments. Do not expose the full reply to parallel tools.
-            pending.cleared_by_tool = True
+            pending.interrupted_by = state.last_outcome
             self._diagnostic(event, "分段期间工具回调清空了共享结果 · 等待核验末段")
-        self._diagnostic(
-            event, f"工具 {tool.name} 已完成 · 本轮已完成 {state.completed_tools} 次"
-        )
+        if state.last_outcome == "error":
+            self._diagnostic(event, f"工具 {tool.name} 报错 · 限定为已发原文或同义承诺")
+        else:
+            self._diagnostic(
+                event,
+                f"工具 {tool.name} 已完成 · 本轮已完成 {state.completed_tools} 次",
+            )
 
     @filter.on_agent_done()
     async def on_agent_done(
@@ -216,7 +225,7 @@ class ToolReplyDedupe(Star):
         state = self._state(event)
         if state is None or state.run_context_id != id(run_context):
             return
-        if not state.completed_tools:
+        if state.last_outcome is None:
             event.set_extra(STATE_KEY, None)
             return
         if (
@@ -227,12 +236,15 @@ class ToolReplyDedupe(Star):
         ):
             self._diagnostic(event, "Agent 没有正常完成的最终助手回复")
             return
-        if state.last_tool_failed:
-            self._diagnostic(event, "最后一次工具执行未成功 · 保留")
-            return
-        evidence = tool_evidence(run_context, state.message_offset, state.last_tool)
+        failed = state.last_outcome == "error"
+        evidence = tool_evidence(
+            run_context, state.message_offset, state.last_tool, require_latest=failed
+        )
         if evidence.followed_up:
             self._diagnostic(event, "本轮出现新的用户输入 · 保留")
+            return
+        if failed and not evidence.narrations:
+            self._diagnostic(event, "无法核对报错工具对应的助手正文 · 保留")
             return
         state.narrations = evidence.narrations
         if response.result_chain:
@@ -278,7 +290,7 @@ class ToolReplyDedupe(Star):
             state.pending = ReplyCandidate(
                 result, text, state.completed_tools, ref(task)
             )
-            if self.debug_logging and state.completed_tools:
+            if self.debug_logging and state.last_outcome is not None:
                 fingerprint = _fingerprint(text)
                 self._diagnostic(
                     event,
@@ -301,13 +313,26 @@ class ToolReplyDedupe(Star):
             self._diagnostic(event, "事件已停止 · 不处理最终回复")
             return
 
-        direct = self._match_direct_texts(state.direct_texts, text)
+        failed = state.last_outcome == "error"
+        direct = (
+            self._match_direct_texts(state.direct_texts, text)
+            if state.direct_texts and not failed
+            else None
+        )
         if direct and direct.duplicate:
             match, reason, tool_name = direct, "工具已直发当前会话", DIRECT_TOOL
         elif previous is None:
             if pending:
-                if pending.text == text and self._keep_unsent_tail(
-                    event, pending, result
+                verified = (
+                    bool(state.narrations) and pending.text == state.narrations[-1]
+                )
+                if (
+                    pending.unconfirmed_tail
+                    and (verified or (not failed and pending.text == text))
+                    and compare(
+                        pending.text, text, self.similarity_threshold, allow_fuzzy=False
+                    ).duplicate
+                    and self._keep_unsent_tail(event, pending, result)
                 ):
                     return
                 self._diagnostic(event, "前一条候选未收到发送确认 · 放行最终回复")
@@ -321,15 +346,24 @@ class ToolReplyDedupe(Star):
             return
         else:
             reason, tool_name = "候选发送已确认", state.last_tool
-            if previous.completed_tools == state.completed_tools:
+            if failed or previous.completed_tools == state.completed_tools:
                 if not state.narrations or previous.text != state.narrations[-1]:
-                    self._diagnostic(event, "两条正文之间没有新的工具完成记录 · 保留")
+                    self._diagnostic(
+                        event, "候选与本轮工具调用正文不符或无新工具记录 · 保留"
+                    )
                     return
                 reason += " · 本轮工具调用记录已核对"
-            match = compare(previous.text, text, self.similarity_threshold)
+            match = compare(
+                previous.text, text, self.similarity_threshold, allow_fuzzy=not failed
+            )
             if not match.duplicate:
-                self._keep_update(event, result, previous, text, match, tool_name)
+                if failed:
+                    self._diagnostic(event, f"{match.reason} · 保留完整回复")
+                else:
+                    self._keep_update(event, result, previous, text, match, tool_name)
                 return
+            if failed:
+                reason += " · 工具报错，仅核对已发文字"
 
         # Detach from any list shared with the runner. The empty chain passes
         # through Core without a platform send or another confirmation hook.
@@ -399,7 +433,8 @@ class ToolReplyDedupe(Star):
         source, candidate.split_source = candidate.split_source, ""
         if chain is None:
             return
-        recover, candidate.cleared_by_tool = candidate.cleared_by_tool, False
+        interrupted, candidate.interrupted_by = candidate.interrupted_by, None
+        recover = interrupted is not None
         result = candidate.result
         expected = None if recover else result
         if event.get_result() is not expected or self._cancelled(event):
@@ -432,7 +467,7 @@ class ToolReplyDedupe(Star):
             return
         candidate.expected_packet = tail
         if (
-            self.trim_repeated_segments
+            (self.trim_repeated_segments or interrupted == "error")
             and source == candidate.text
             and not candidate.attached_image
             and not any(isinstance(part, Image) for part in chain)
@@ -440,9 +475,17 @@ class ToolReplyDedupe(Star):
             candidate.split = SplitProof.capture(source, tail)
         if not recover:
             return
+        if interrupted == "error":
+            # The splitter retained the last packet after delivering the head.
+            # Never restore an old promise here. Only the verified final reply
+            # may complete the missing tail after we know what it actually says.
+            if candidate.split:
+                candidate.unconfirmed_tail = tail
+                self._diagnostic(event, "工具报错打断分段 · 保留末段待最终回复核对")
+            return
         # Rejoin the normal send pipeline. Only a successful after_send can
         # confirm this candidate. Never send here or manufacture an acknowledgement.
-        candidate.restored_tail = tail
+        candidate.unconfirmed_tail = tail
         event.set_result(result)
         logger.info(
             f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 工具 {state.last_tool}"
@@ -479,13 +522,13 @@ class ToolReplyDedupe(Star):
             or candidate.result.type is not None
             or candidate.result.result_content_type != ResultContentType.LLM_RESULT
         ):
-            if state.completed_tools:
+            if state.last_outcome is not None:
                 self._diagnostic(event, "实际发送内容与候选或分段不符 · 不确认原文")
             return
         state.sent = SentReply(
             candidate.text, candidate.completed_tools, candidate.split
         )
-        if state.completed_tools:
+        if state.last_outcome is not None:
             self._log_confirmation(event, state.sent, cleared=result is None)
 
     def _log_confirmation(
