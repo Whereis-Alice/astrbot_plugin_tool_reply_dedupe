@@ -34,7 +34,10 @@ class ReplyCandidate:
 
 @dataclass(frozen=True)
 class SentReply:
+    # The tool history retains the original narration, even when a later
+    # decorator removes directives from the packet delivered to the user.
     text: str
+    visible_text: str
     completed_tools: int
     split: SplitProof | None
 

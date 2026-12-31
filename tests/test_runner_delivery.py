@@ -18,6 +18,8 @@ from astrbot.core.star.star_handler import EventType
 from mcp.types import CallToolResult, TextContent
 from test_pipeline_race import decorate_pipeline, harness, llm_result
 
+from tts_receipt import GENIE
+
 HEAD = "远处的山看起来更清晰了，中间那片云雾环绕着山峰，山脚还有条小河"
 TAIL = "光从云层里面透出来照在河面上，你准备把这张照片挂到客厅的哪一面墙上？"
 FIRST = HEAD + "。\n" + TAIL
@@ -26,6 +28,7 @@ INTRO = "需要的资料已经整理好了"
 PROMISE = "请稍等，我现在就发给你"
 PROMISED = INTRO + "。\n" + PROMISE
 IMMEDIATE = PROMISED.replace("现在", "马上")
+TTS_TAGS = " [emotion=平静] $" + "空" * 34 + "$"
 
 
 class ScriptedProvider(Provider):
@@ -77,6 +80,7 @@ async def run_turn(
     trim=True,
     error=False,
     steer=False,
+    tts=False,
 ):
     event, plugin, _, hooks, respond, callbacks = await harness(monkeypatch)
     event.trace = Mock()
@@ -153,7 +157,27 @@ async def run_turn(
         result.chain[:] = [Plain(tail)]
 
     turn = SimpleNamespace(input=SimpleNamespace(event=event), events=events)
-    decorate = await decorate_pipeline(monkeypatch, plugin, split)
+
+    async def sanitize(ev):
+        # Genie edits the pending Plain in place at priority 0, after the
+        # splitter. Its on_llm_response has already cleaned the final reply.
+        if result := ev.get_result():
+            for part in result.chain:
+                if isinstance(part, Plain):
+                    part.text = part.text.removesuffix(TTS_TAGS)
+
+    decorate = await decorate_pipeline(
+        monkeypatch, plugin, split, sanitize=sanitize if tts else None
+    )
+    if tts:
+        lookup = plugin.context.get_registered_star
+        genie = SimpleNamespace(
+            activated=True,
+            star_cls=SimpleNamespace(_should_inject_llm_translation_tags=lambda: True),
+        )
+        plugin.context.get_registered_star = lambda name: (
+            genie if name == GENIE else lookup(name)
+        )
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(produce())
         async for packet in present_turn(turn, streaming=False, show_tool_use=False):
@@ -182,6 +206,71 @@ def test_native_runner_and_delivery_order(monkeypatch, timing, final):
 
 
 UPDATE = "上传失败了，请先保留本地文件"
+
+
+@pytest.mark.parametrize("timing", ["during", "after", "queued", "late"])
+@pytest.mark.parametrize("error", [False, True])
+@pytest.mark.parametrize("options", [{}, {"strict": True}, {"trim": False}])
+def test_genie_cleans_the_tool_tail_after_splitting(
+    monkeypatch, timing, error, options
+):
+    log = Mock()
+    monkeypatch.setattr("main.logger", log)
+    before = FIRST + TTS_TAGS
+    sent, confirmations = asyncio.run(
+        asyncio.wait_for(
+            run_turn(
+                monkeypatch,
+                timing,
+                FIRST,
+                introductions=(before,),
+                error=error,
+                tts=True,
+                **options,
+            ),
+            timeout=5,
+        )
+    )
+    assert sent == [HEAD, TAIL]
+    assert confirmations == 1
+    records = "\n".join(call.args[0] for call in log.info.call_args_list)
+    if error and timing in {"during", "late"}:
+        assert "最终回复仅补末段" in records and "已跳过" not in records
+    else:
+        assert f"原始正文 {len(before)} 字符" in records
+        assert f"可见正文 {len(FIRST)} 字符" in records
+        assert "已核对 Genie TTS 标签清理" in records and "已跳过" in records
+    for secret in [HEAD, TAIL, "平静", "空空", "tool-private-payload"]:
+        assert secret not in records
+
+
+@pytest.mark.parametrize(
+    "final, options, extra",
+    [
+        (FIRST + "\n" + UPDATE, {}, [UPDATE]),
+        (HEAD + "。\n" + UPDATE, {}, [UPDATE]),
+        (UPDATE + "。\n" + TAIL, {}, [UPDATE + "。"]),
+        (HEAD + "。\n" + UPDATE, {"trim": False}, [HEAD, UPDATE]),
+        (HEAD + "。\n" + UPDATE, {"error": True}, [HEAD, UPDATE]),
+        (FIRST, {"steer": True}, [HEAD, TAIL]),
+    ],
+)
+def test_genie_cleaned_receipt_preserves_changes(monkeypatch, final, options, extra):
+    sent, confirmations = asyncio.run(
+        asyncio.wait_for(
+            run_turn(
+                monkeypatch,
+                "queued",
+                final,
+                introductions=(FIRST + TTS_TAGS,),
+                tts=True,
+                **options,
+            ),
+            timeout=5,
+        )
+    )
+    assert sent == [HEAD, TAIL, *extra]
+    assert confirmations == 2
 
 
 @pytest.mark.parametrize("timing", ["during", "after", "queued"])

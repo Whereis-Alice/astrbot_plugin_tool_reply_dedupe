@@ -26,6 +26,7 @@ if __package__:
         same_sentence,
     )
     from .reply_match import Match, SplitProof, compare
+    from .tts_receipt import genie_packet
     from .turn_evidence import message_count, tool_evidence
 else:  # Standalone entry point used by the offline pipeline tests.
     from delivery import (
@@ -38,6 +39,7 @@ else:  # Standalone entry point used by the offline pipeline tests.
         same_sentence,
     )
     from reply_match import Match, SplitProof, compare
+    from tts_receipt import genie_packet
     from turn_evidence import message_count, tool_evidence
 
 if TYPE_CHECKING:
@@ -119,11 +121,22 @@ class ToolReplyDedupe(Star):
             or event.get_extra("agent_stop_requested")
         )
 
+    def _same_genie_text(
+        self, event: AstrMessageEvent, original: str, visible: str, final: str
+    ) -> bool:
+        # Genie's LLM hook can leave pause directives for its later send
+        # hook. Only recognize a verbatim part of the same tagged narration.
+        return final == visible or (
+            original.startswith(final)
+            and genie_packet(self.context, event, final) == visible
+        )
+
     def _keep_unsent_tail(
         self,
         event: AstrMessageEvent,
         candidate: ReplyCandidate,
         result: MessageEventResult,
+        final: str,
     ) -> bool:
         """Use the normal final delivery for the missing tail, never initiate a retry."""
         tail = candidate.unconfirmed_tail
@@ -134,13 +147,33 @@ class ToolReplyDedupe(Star):
             or candidate.result.is_stopped()
             or candidate.result.type is not None
             or candidate.result.result_content_type != ResultContentType.LLM_RESULT
-            or plain_body(
-                candidate.result.chain, event.get_sender_id(), split_packet=True
-            )
-            != tail
             or not is_split_tail(candidate.text, tail)
         ):
             return False
+        retained = plain_body(
+            candidate.result.chain, event.get_sender_id(), split_packet=True
+        )
+        if (
+            retained != tail
+            or not compare(
+                candidate.text, final, self.similarity_threshold, allow_fuzzy=False
+            ).duplicate
+        ):
+            # No receipt: only complete the original head with the exact
+            # visible tail from the verified final. Never retry hidden tags.
+            split = candidate.split or SplitProof.capture(candidate.text, tail)
+            if not split or split.tail != tail or not final.startswith(split.head):
+                return False
+            cleaned = genie_packet(self.context, event, tail)
+            if (
+                not cleaned
+                or retained not in (tail, cleaned)
+                or not self._same_genie_text(
+                    event, tail, cleaned, final[len(split.head) :]
+                )
+            ):
+                return False
+            tail = cleaned
         replace_body(result, tail)
         logger.info(
             f"{LOG_PREFIX} 消息 {event.message_obj.message_id} · 末段未确认"
@@ -329,10 +362,7 @@ class ToolReplyDedupe(Star):
                 if (
                     pending.unconfirmed_tail
                     and (verified or (not failed and pending.text == text))
-                    and compare(
-                        pending.text, text, self.similarity_threshold, allow_fuzzy=False
-                    ).duplicate
-                    and self._keep_unsent_tail(event, pending, result)
+                    and self._keep_unsent_tail(event, pending, result, text)
                 ):
                     return
                 self._diagnostic(event, "前一条候选未收到发送确认 · 放行最终回复")
@@ -346,6 +376,8 @@ class ToolReplyDedupe(Star):
             return
         else:
             reason, tool_name = "候选发送已确认", state.last_tool
+            if previous.visible_text != previous.text:
+                reason += " · 已核对 Genie TTS 标签清理"
             if failed or previous.completed_tools == state.completed_tools:
                 if not state.narrations or previous.text != state.narrations[-1]:
                     self._diagnostic(
@@ -353,9 +385,17 @@ class ToolReplyDedupe(Star):
                     )
                     return
                 reason += " · 本轮工具调用记录已核对"
-            match = compare(
-                previous.text, text, self.similarity_threshold, allow_fuzzy=not failed
-            )
+            if previous.visible_text != previous.text and self._same_genie_text(
+                event, previous.text, previous.visible_text, text
+            ):
+                match = Match(True, "可见正文一致", 1.0)
+            else:
+                match = compare(
+                    previous.visible_text,
+                    text,
+                    self.similarity_threshold,
+                    allow_fuzzy=not failed,
+                )
             if not match.duplicate:
                 if failed:
                     self._diagnostic(event, f"{match.reason} · 保留完整回复")
@@ -493,6 +533,29 @@ class ToolReplyDedupe(Star):
             f" · 摘要 {_fingerprint(candidate.text)}"
         )
 
+    def _confirm_packet(
+        self, event: AstrMessageEvent, candidate: ReplyCandidate, delivered: str
+    ) -> SentReply | None:
+        expected = candidate.expected_packet or candidate.text
+        visible, split = candidate.text, candidate.split
+        if delivered != expected:
+            if (
+                not delivered
+                or genie_packet(self.context, event, expected) != delivered
+            ):
+                return None
+            visible = delivered
+            if expected != candidate.text:
+                # OutputProSplit already sent the head outside Genie's hook.
+                # Require an exact boundary even with update trimming off.
+                proof = split or SplitProof.capture(candidate.text, expected)
+                if not proof or proof.tail != expected:
+                    return None
+                visible = proof.head + delivered
+                if split:
+                    split = SplitProof(proof.head, delivered)
+        return SentReply(candidate.text, visible, candidate.completed_tools, split)
+
     @filter.after_message_sent(priority=1000)
     async def after_send(self, event: AstrMessageEvent) -> None:
         state = self._state(event)
@@ -517,17 +580,15 @@ class ToolReplyDedupe(Star):
             allow_image=True,
         )
         if (
-            delivered != (candidate.expected_packet or candidate.text)
-            or candidate.result.is_stopped()
-            or candidate.result.type is not None
-            or candidate.result.result_content_type != ResultContentType.LLM_RESULT
+            not candidate.result.is_stopped()
+            and candidate.result.type is None
+            and candidate.result.result_content_type == ResultContentType.LLM_RESULT
         ):
+            state.sent = self._confirm_packet(event, candidate, delivered)
+        if state.sent is None:
             if state.last_outcome is not None:
                 self._diagnostic(event, "实际发送内容与候选或分段不符 · 不确认原文")
             return
-        state.sent = SentReply(
-            candidate.text, candidate.completed_tools, candidate.split
-        )
         if state.last_outcome is not None:
             self._log_confirmation(event, state.sent, cleared=result is None)
 
@@ -544,6 +605,11 @@ class ToolReplyDedupe(Star):
                 event,
                 f"AstrBot 已确认候选回复发送（原始正文 {len(candidate.text)} 字符）"
                 f" · 摘要 {fingerprint}"
+                + (
+                    f" · 已核对 Genie TTS 标签清理（可见正文 {len(candidate.visible_text)} 字符）"
+                    if candidate.visible_text != candidate.text
+                    else ""
+                )
                 + (" · 已核对分段边界" if candidate.split else "")
                 + (" · 工具回调已清空共享结果" if cleared else ""),
             )

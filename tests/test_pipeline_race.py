@@ -361,7 +361,7 @@ def test_shortened_final_is_decided_before_the_splitter_sends(monkeypatch, case)
     asyncio.run(scenario())
 
 
-async def decorate_pipeline(monkeypatch, plugin, split, attach=None):
+async def decorate_pipeline(monkeypatch, plugin, split, attach=None, *, sanitize=None):
     """Run the actual decorator loop (including its post-hook result lookup)."""
     stage = decorate_stage.ResultDecorateStage()
     config = {
@@ -408,6 +408,7 @@ async def decorate_pipeline(monkeypatch, plugin, split, attach=None):
             plugin.before_split,
             split,
             plugin.after_split,
+            sanitize,
         )
         if fn is not None
     ]
